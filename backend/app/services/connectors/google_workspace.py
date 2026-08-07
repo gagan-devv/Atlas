@@ -5,6 +5,7 @@ Syncs Gmail (messages) and Google Calendar (events).
 Implements exponential backoff for rate limits.
 Detects 401s and signals requires_reauth.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -13,6 +14,13 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.core.logging import get_logger
+from app.core.security import decrypt_token, encrypt_token
+from app.domain.interfaces.base_connector import BaseConnector
+from app.domain.models.connector import Connector, ConnectorStatus, OAuthToken
+from app.infrastructure.database import get_session_factory
+from app.infrastructure.neo4j_client import upsert_meeting_node, upsert_message_node
+from app.workers.embedding_tasks import batch_embed_chunks
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -24,14 +32,6 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential_jitter,
 )
-
-from app.core.logging import get_logger
-from app.core.security import decrypt_token, encrypt_token
-from app.domain.interfaces.base_connector import BaseConnector
-from app.domain.models.connector import Connector, ConnectorStatus, OAuthToken
-from app.infrastructure.database import get_session_factory
-from app.infrastructure.neo4j_client import upsert_message_node, upsert_meeting_node
-from app.workers.embedding_tasks import batch_embed_chunks
 
 logger = get_logger(__name__)
 
@@ -57,7 +57,11 @@ class GoogleWorkspaceConnector(BaseConnector):
         factory = get_session_factory()
 
         async with factory() as session:
-            token_row = await session.get(OAuthToken, self.connector.id)
+            from sqlalchemy import select
+
+            stmt = select(OAuthToken).where(OAuthToken.connector_id == self.connector.id)
+            result = await session.execute(stmt)
+            token_row = result.scalar_one_or_none()
             if not token_row:
                 raise ValueError(f"No OAuth token for connector {self.connector.id}")
 
@@ -80,7 +84,11 @@ class GoogleWorkspaceConnector(BaseConnector):
                 creds.refresh(Request())
                 # Persist refreshed token
                 async with factory() as session:
-                    token_row = await session.get(OAuthToken, self.connector.id)
+                    from sqlalchemy import select as sel
+
+                    stmt = sel(OAuthToken).where(OAuthToken.connector_id == self.connector.id)
+                    result = await session.execute(stmt)
+                    token_row = result.scalar_one_or_none()
                     if token_row:
                         token_row.access_token = encrypt_token(creds.token)
                         session.add(token_row)
@@ -92,46 +100,75 @@ class GoogleWorkspaceConnector(BaseConnector):
         return creds
 
     async def authenticate(self, auth_code: str) -> None:
-        """Exchange authorization code for tokens and persist them."""
-        from google_auth_oauthlib.flow import Flow
+        """Exchange authorization code for tokens and persist them.
+
+        Uses direct HTTP token exchange to avoid google-auth-oauthlib PKCE
+        warnings/errors that occur when Flow doesn't have the original code_verifier.
+        """
+        import httpx
+
         from app.core.config import get_settings
 
         settings = get_settings()
-        flow = Flow.from_client_config(
-            {
-                "web": {
+
+        # Direct token exchange — bypasses google-auth-oauthlib Flow entirely
+        async with httpx.AsyncClient() as http:
+            token_res = await http.post(
+                "https://oauth2.googleapis.com/token",
+                data={
                     "client_id": settings.GOOGLE_CLIENT_ID,
                     "client_secret": settings.GOOGLE_CLIENT_SECRET,
-                    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-                    "token_uri": "https://oauth2.googleapis.com/token",
-                    "redirect_uris": [settings.GOOGLE_REDIRECT_URI],
-                }
-            },
-            scopes=settings.google_scopes_list,
-            redirect_uri=settings.GOOGLE_REDIRECT_URI,
-        )
-        flow.fetch_token(code=auth_code)
-        creds = flow.credentials
+                    "code": auth_code,
+                    "grant_type": "authorization_code",
+                    "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+                },
+            )
+
+        if token_res.status_code != 200:
+            error_body = token_res.text
+            raise ValueError(
+                f"Google token exchange failed (HTTP {token_res.status_code}): {error_body}"
+            )
+
+        token_data = token_res.json()
+        access_token = token_data.get("access_token")
+        refresh_token = token_data.get("refresh_token", "")
+        scope = token_data.get("scope", "")
+
+        if not access_token:
+            raise ValueError(f"No access_token in Google response: {token_data}")
 
         factory = get_session_factory()
         async with factory() as session:
-            existing = await session.get(OAuthToken, self.connector.id)
+            from sqlalchemy import select
+
+            # Look up existing token by connector_id (not primary key)
+            stmt = select(OAuthToken).where(OAuthToken.connector_id == self.connector.id)
+            result = await session.execute(stmt)
+            existing = result.scalar_one_or_none()
+
             if existing:
-                existing.access_token = encrypt_token(creds.token)
-                existing.refresh_token = encrypt_token(creds.refresh_token or "")
+                existing.access_token = encrypt_token(access_token)
+                if refresh_token:
+                    existing.refresh_token = encrypt_token(refresh_token)
+                existing.scope = scope
                 session.add(existing)
             else:
                 token = OAuthToken(
                     id=uuid.uuid4(),
                     connector_id=self.connector.id,
-                    access_token=encrypt_token(creds.token),
-                    refresh_token=encrypt_token(creds.refresh_token or ""),
-                    scope=" ".join(creds.scopes or []),
+                    access_token=encrypt_token(access_token),
+                    refresh_token=encrypt_token(refresh_token) if refresh_token else None,
+                    scope=scope,
                 )
                 session.add(token)
 
-            self.connector.status = ConnectorStatus.ACTIVE
-            session.add(self.connector)
+            # Reload connector in this session to avoid detached instance issues
+            connector_in_session = await session.get(Connector, self.connector.id)
+            if connector_in_session:
+                connector_in_session.status = ConnectorStatus.ACTIVE
+                session.add(connector_in_session)
+
             await session.commit()
 
         logger.info("Google Workspace authenticated", connector_id=str(self.connector.id))
@@ -178,16 +215,16 @@ class GoogleWorkspaceConnector(BaseConnector):
                 # Parse sender display name and email from "Display Name <email>" or bare "email"
                 if "<" in from_header and ">" in from_header:
                     sender_name = from_header[: from_header.index("<")].strip().strip('"')
-                    sender_email = from_header[from_header.index("<") + 1 : from_header.index(">")].strip()
+                    sender_email = from_header[
+                        from_header.index("<") + 1 : from_header.index(">")
+                    ].strip()
                 else:
                     sender_email = from_header.strip()
                     sender_name = ""
 
                 snippet = msg.get("snippet", "")
                 internal_date = msg.get("internalDate", "0")
-                timestamp_str = datetime.fromtimestamp(
-                    int(internal_date) / 1000, UTC
-                ).isoformat()
+                timestamp_str = datetime.fromtimestamp(int(internal_date) / 1000, UTC).isoformat()
 
                 chunks.append(
                     {
@@ -259,9 +296,7 @@ class GoogleWorkspaceConnector(BaseConnector):
             start_time = event.get("start", {}).get(
                 "dateTime", event.get("start", {}).get("date", "")
             )
-            end_time = event.get("end", {}).get(
-                "dateTime", event.get("end", {}).get("date", "")
-            )
+            end_time = event.get("end", {}).get("dateTime", event.get("end", {}).get("date", ""))
             attendees = event.get("attendees", [])
             attendee_emails = [a["email"] for a in attendees if "email" in a]
 
@@ -355,3 +390,7 @@ class GoogleWorkspaceConnector(BaseConnector):
         while True:
             await asyncio.sleep(300)  # 5-minute polling interval
             yield {"type": "poll_tick", "payload": {}}
+
+    async def teardown(self) -> None:
+        """Cleanup resources (no-op for Phase 1)."""
+        pass

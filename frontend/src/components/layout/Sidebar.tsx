@@ -5,10 +5,9 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   LayoutDashboard, Search, Settings, Zap, Github,
-  Mail, FolderOpen, Plus, ChevronRight, Wifi, WifiOff
+  Mail, FolderOpen, Plus, Home
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/lib/store/useAppStore";
 
 interface NavItem {
   id: string;
@@ -19,6 +18,7 @@ interface NavItem {
 }
 
 const navItems: NavItem[] = [
+  { id: "dashboard", label: "Dashboard",      href: "/dashboard", icon: <Home size={16} />,            shortcut: "⌘D" },
   { id: "briefing",  label: "Daily Briefing", href: "/briefing",  icon: <LayoutDashboard size={16} />, shortcut: "⌘1" },
   { id: "search",    label: "Search",         href: "/search",    icon: <Search size={16} />,          shortcut: "⌘K" },
 ];
@@ -31,7 +31,6 @@ const connectorItems = [
 
 export function Sidebar() {
   const pathname = usePathname();
-  const { setCommandBarOpen } = useAppStore();
 
   return (
     <motion.aside

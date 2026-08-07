@@ -1,12 +1,11 @@
 [build-system]
 requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlas-backend"
 version = "0.1.0"
 description = "Atlas Personal Command Center — FastAPI Backend"
-readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     # ── Web Framework ─────────────────────────────────────────────
@@ -36,7 +35,7 @@ dependencies = [
     # ── Security ──────────────────────────────────────────────────
     "python-jose[cryptography]>=3.3.0",
     "cryptography>=42.0.0",
-    "passlib[bcrypt]>=1.7.4",
+    "bcrypt>=4.0.0",
     "python-multipart>=0.0.9",
 
     # ── Background Tasks ──────────────────────────────────────────
@@ -101,14 +100,17 @@ select = [
     "ANN", # annotations
 ]
 ignore = [
-    "ANN101", # self type annotation
-    "ANN102", # cls type annotation
+    "ANN401", # dynamically typed expressions
+    "ANN001", # missing type annotation
+    "E501",   # line too long
+    "S106",   # hardcoded password assignments
+    "B904",   # raise from err
     "S101",   # assert statements (ok in tests)
     "B008",   # function call in default argument (FastAPI Depends)
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["S101", "ANN"]
+"tests/**/*.py" = ["S101", "ANN", "S106"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -122,3 +124,6 @@ ignore_missing_imports = true
 
 [tool.coverage.run]
 omit = ["tests/*", "alembic/*"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]

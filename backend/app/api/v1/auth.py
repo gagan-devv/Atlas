@@ -1,22 +1,18 @@
 """Atlas — Authentication API router."""
+
 from __future__ import annotations
 
 import uuid
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import RedirectResponse
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_current_user, get_db
 from app.core.config import get_settings
 from app.core.security import (
     create_access_token,
     create_refresh_token,
+    decode_token,
     hash_password,
     verify_password,
-    decode_token,
 )
 from app.domain.models.connector import Connector, ConnectorProvider, ConnectorStatus
 from app.domain.models.user import User
@@ -28,11 +24,16 @@ from app.domain.schemas.auth import (
     TokenResponse,
     UserResponse,
 )
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 # ── Helper ────────────────────────────────────────────────────────────────────
+
 
 async def _get_or_create_connector(
     session: AsyncSession,
@@ -63,6 +64,7 @@ async def _get_or_create_connector(
 
 
 # ── Registration / Login / Refresh / Me ──────────────────────────────────────
+
 
 @router.post(
     "/register",
@@ -175,6 +177,35 @@ async def get_me(current_user: User = Depends(get_current_user)) -> UserResponse
 
 # ── OAuth Initiate Endpoints ──────────────────────────────────────────────────
 
+
+@router.get("/oauth/google/login/initiate", summary="Initiate Google OAuth flow for Login")
+async def google_login_initiate() -> dict:
+    """Return a Google OAuth authorization URL for user login."""
+    from google_auth_oauthlib.flow import Flow
+
+    settings = get_settings()
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": settings.GOOGLE_CLIENT_ID,
+                "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [settings.GOOGLE_REDIRECT_URI],
+            }
+        },
+        scopes=["openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"],
+        redirect_uri=settings.GOOGLE_REDIRECT_URI,
+    )
+    auth_url, _ = flow.authorization_url(
+        state="login_flow",
+        access_type="offline",
+        include_granted_scopes="true",
+    )
+    return {"auth_url": auth_url}
+
+
 @router.get("/oauth/google/initiate", summary="Initiate Google OAuth flow")
 async def google_oauth_initiate(
     current_user: User = Depends(get_current_user),
@@ -207,6 +238,9 @@ async def google_oauth_initiate(
         state=state_token,
         access_type="offline",
         include_granted_scopes="true",
+        prompt="consent",
+        code_challenge=None,
+        code_challenge_method=None,
     )
     return {"auth_url": auth_url}
 
@@ -234,6 +268,82 @@ async def github_oauth_initiate(
 
 
 # ── OAuth Callback Endpoints ──────────────────────────────────────────────────
+
+
+@router.get("/oauth/google/login/callback", summary="Google OAuth login callback")
+async def google_login_callback(
+    code: str,
+    state: str | None = None,
+    session: AsyncSession = Depends(get_db),
+) -> RedirectResponse:
+    """Handle Google OAuth redirect for login. Exchange code for user info, create/login user, redirect with token."""
+    import httpx
+    
+    if state != "login_flow":
+        return RedirectResponse("http://localhost:3000/login?error=google_auth_failed", status_code=302)
+
+    settings = get_settings()
+    
+    # Exchange code for token
+    async with httpx.AsyncClient() as client:
+        token_res = await client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": settings.GOOGLE_CLIENT_ID,
+                "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                "code": code,
+                "grant_type": "authorization_code",
+                "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+            },
+        )
+        if token_res.status_code != 200:
+            return RedirectResponse("http://localhost:3000/login?error=google_auth_failed", status_code=302)
+            
+        access_token = token_res.json().get("access_token")
+        
+        # Get user info
+        user_res = await client.get(
+            "https://www.googleapis.com/oauth2/v2/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"}
+        )
+        if user_res.status_code != 200:
+            return RedirectResponse("http://localhost:3000/login?error=google_auth_failed", status_code=302)
+            
+        user_info = user_res.json()
+        email = user_info.get("email")
+        full_name = user_info.get("name")
+        
+    if not email:
+        return RedirectResponse("http://localhost:3000/login?error=google_auth_failed", status_code=302)
+        
+    # Check if user exists
+    result = await session.execute(select(User).where(User.email == email))
+    user = result.scalar_one_or_none()
+    
+    if not user:
+        # Create user
+        user = User(
+            id=uuid.uuid4(),
+            email=email,
+            hashed_password=hash_password(str(uuid.uuid4())), # Random password for OAuth users
+            full_name=full_name,
+        )
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
+        
+    if not user.is_active:
+        return RedirectResponse("http://localhost:3000/login?error=account_disabled", status_code=302)
+        
+    # Generate tokens
+    jwt_access = create_access_token(str(user.id))
+    jwt_refresh = create_refresh_token(str(user.id))
+    
+    return RedirectResponse(
+        f"http://localhost:3000/login?access_token={jwt_access}&refresh_token={jwt_refresh}",
+        status_code=302,
+    )
+
 
 @router.get("/oauth/google/callback", summary="Google OAuth callback")
 async def google_oauth_callback(
@@ -263,13 +373,20 @@ async def google_oauth_callback(
         connector = GoogleWorkspaceConnector(connector=connector_row, user_id=user_id)
         await connector.authenticate(code)
 
+        # Trigger initial sync in background
+        from app.workers.sync_tasks import sync_connector_job
+
+        sync_connector_job.apply_async(args=[str(user_id), str(connector_row.id)], countdown=2)
+
         return RedirectResponse(
             "http://localhost:3000/settings?connected=google",
             status_code=302,
         )
-    except Exception:
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
         return RedirectResponse(
-            "http://localhost:3000/settings?error=google_auth_failed",
+            f"http://localhost:3000/settings?error=google_auth_failed:{type(e).__name__}",
             status_code=302,
         )
 
@@ -293,21 +410,26 @@ async def github_oauth_callback(
             raise ValueError("Invalid token purpose")
         user_id = uuid.UUID(state_data["sub"])
 
-        connector_row = await _get_or_create_connector(
-            session, user_id, ConnectorProvider.GITHUB
-        )
+        connector_row = await _get_or_create_connector(session, user_id, ConnectorProvider.GITHUB)
 
         from app.services.connectors.github_connector import GitHubConnector
 
         connector = GitHubConnector(connector=connector_row, user_id=user_id)
         await connector.authenticate(code)
 
+        # Trigger initial sync in background
+        from app.workers.sync_tasks import sync_connector_job
+
+        sync_connector_job.apply_async(args=[str(user_id), str(connector_row.id)], countdown=2)
+
         return RedirectResponse(
             "http://localhost:3000/settings?connected=github",
             status_code=302,
         )
-    except Exception:
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
         return RedirectResponse(
-            "http://localhost:3000/settings?error=github_auth_failed",
+            f"http://localhost:3000/settings?error=github_auth_failed:{type(e).__name__}",
             status_code=302,
         )

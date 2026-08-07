@@ -1,17 +1,17 @@
 """Atlas — SyncLog ORM model."""
+
 from __future__ import annotations
 
 import enum
 import uuid
 
+from app.domain.models.base import Base
 from sqlalchemy import Enum, ForeignKey, Integer, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.domain.models.base import Base
 
-
-class SyncStatus(str, enum.Enum):
+class SyncStatus(str, enum.Enum):  # noqa: UP042
     """Outcome status of a sync run."""
 
     PENDING = "pending"
@@ -29,9 +29,7 @@ class SyncLog(Base):
 
     __tablename__ = "sync_logs"
 
-    id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
-    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     connector_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("connectors.id", ondelete="CASCADE"),
@@ -39,7 +37,7 @@ class SyncLog(Base):
         index=True,
     )
     status: Mapped[SyncStatus] = mapped_column(
-        Enum(SyncStatus), default=SyncStatus.PENDING, nullable=False
+        Enum(SyncStatus, values_callable=lambda obj: [e.value for e in obj]), default=SyncStatus.PENDING, nullable=False
     )
     items_synced: Mapped[int] = mapped_column(Integer, default=0)
     items_failed: Mapped[int] = mapped_column(Integer, default=0)
@@ -49,7 +47,7 @@ class SyncLog(Base):
     meta_json: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
     # ── Relationships ─────────────────────────────────────────────────────────
-    connector: Mapped["Connector"] = relationship(  # noqa: F821
+    connector: Mapped[Connector] = relationship(  # noqa: F821
         "Connector", back_populates="sync_logs"
     )
 

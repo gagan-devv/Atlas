@@ -1,4 +1,5 @@
 """Atlas — Infrastructure: Redis client for Pub/Sub and Celery."""
+
 from __future__ import annotations
 
 import json
@@ -6,7 +7,6 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import redis.asyncio as aioredis
-
 from app.core.config import get_settings
 from app.core.logging import get_logger
 
@@ -41,6 +41,12 @@ async def close_redis_pool() -> None:
         await _redis_pool.disconnect()
         _redis_pool = None
         logger.info("Redis pool closed")
+
+
+def reset_redis_pool() -> None:
+    """Reset the global Redis pool for Celery workers with fresh event loops."""
+    global _redis_pool
+    _redis_pool = None
 
 
 # ── Pub/Sub Helpers ───────────────────────────────────────────────────────────

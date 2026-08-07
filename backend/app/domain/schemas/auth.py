@@ -1,4 +1,5 @@
 """Atlas — Pydantic v2 schemas for Auth endpoints."""
+
 from __future__ import annotations
 
 import uuid
@@ -44,20 +45,21 @@ class TokenResponse(BaseModel):
 
     access_token: str
     refresh_token: str
-    token_type: str = "bearer"
+    token_type: str = "bearer"  # noqa: S105
     expires_in: int  # seconds
 
 
 class UserResponse(BaseModel):
-    """Public user profile (never exposes hashed_password)."""
+    """Public user profile data."""
 
     id: uuid.UUID
-    email: EmailStr
-    full_name: str | None
-    avatar_url: str | None
+    email: str
+    full_name: str | None = None
+    avatar_url: str | None = None
     is_active: bool
     is_verified: bool
     created_at: datetime
+    settings_json: dict = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
 

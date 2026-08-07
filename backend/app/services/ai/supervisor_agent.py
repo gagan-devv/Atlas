@@ -15,20 +15,20 @@ Graph State:
     citations      Source IDs from RAG pipeline
     error          Any error encountered during processing
 """
+
 from __future__ import annotations
 
 import uuid
 from typing import Any, Literal, TypedDict
-
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_openai import ChatOpenAI
-from langgraph.graph import END, StateGraph
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.services.ai.action_agent import ActionAgent
 from app.services.ai.synthesizer_agent import SynthesizerAgent
 from app.services.ai.triage_agent import TriageAgent
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from langgraph.graph import END, StateGraph
 
 logger = get_logger(__name__)
 
@@ -57,7 +57,23 @@ async def supervisor_node(state: AtlasState) -> AtlasState:
     """
     Classify intent and route to the appropriate sub-agent.
     Uses temperature=0 for deterministic routing.
+
+    If a valid intent is already set in the state (e.g., pre-classified by
+    the omni_search endpoint or briefing service), the LLM call is skipped
+    to save latency and avoid misrouting.
     """
+    valid_intents = {"triage", "search", "action"}
+
+    # Skip LLM classification if intent is already pre-classified
+    existing_intent = state.get("intent")
+    if existing_intent in valid_intents:
+        logger.info(
+            "Supervisor skipping classification — intent pre-set",
+            intent=existing_intent,
+            user_id=state.get("user_id"),
+        )
+        return state
+
     settings = get_settings()
 
     llm = ChatOpenAI(
@@ -82,7 +98,6 @@ Respond with ONLY the intent label. No explanation."""
     )
 
     intent_raw = response.content.strip().lower()
-    valid_intents = {"triage", "search", "action"}
     intent = intent_raw if intent_raw in valid_intents else "unknown"
 
     logger.info("Supervisor routed request", intent=intent, user_id=state.get("user_id"))

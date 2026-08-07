@@ -6,6 +6,7 @@ Handles:
   - AES-256-GCM encryption/decryption for OAuth tokens at rest
   - Password hashing (bcrypt)
 """
+
 from __future__ import annotations
 
 import base64
@@ -13,24 +14,24 @@ import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from jose import JWTError, jwt
-from passlib.context import CryptContext
-
+import bcrypt
 from app.core.config import get_settings
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from jose import jwt
 
 # ── Password hashing ──────────────────────────────────────────────────────────
-_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 def hash_password(plain_password: str) -> str:
     """Return a bcrypt hash of the given password."""
-    return _pwd_context.hash(plain_password)
+    salt = bcrypt.gensalt(rounds=12)
+    hashed = bcrypt.hashpw(plain_password.encode("utf-8"), salt)
+    return hashed.decode("utf-8")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify a plain-text password against its bcrypt hash."""
-    return _pwd_context.verify(plain_password, hashed_password)
+    return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
 
 
 # ── JWT ───────────────────────────────────────────────────────────────────────
@@ -52,10 +53,7 @@ def create_access_token(
     """
     settings = get_settings()
     now = datetime.now(UTC)
-    expire = now + (
-        expires_delta
-        or timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
-    )
+    expire = now + (expires_delta or timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES))
     payload: dict[str, Any] = {
         "sub": subject,
         "iat": now,
