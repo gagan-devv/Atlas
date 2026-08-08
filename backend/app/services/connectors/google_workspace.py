@@ -188,13 +188,49 @@ class GoogleWorkspaceConnector(BaseConnector):
             neo4j_data_list contains dicts with keys needed to call upsert_message_node.
         """
         since_ts = int(since.timestamp())
-        query = f"after:{since_ts}"
+        # Fetch recent emails - rely on sender/subject filters below to skip junk
+        # (category:primary doesn't work for accounts without inbox tabs)
+        query = f"after:{since_ts} -category:promotions -category:social -in:sent"
 
-        results = service.users().messages().list(userId="me", q=query, maxResults=100).execute()
+        results = service.users().messages().list(userId="me", q=query, maxResults=50).execute()
         messages = results.get("messages", [])
         synced = 0
         chunks: list[dict[str, Any]] = []
         neo4j_data: list[dict[str, Any]] = []
+
+        # Transactional/no-action senders and subject keywords to skip
+        _skip_senders = {
+            "noreply@github.com",
+            "notifications@github.com",
+            "github.com",
+            "noreply@linear.app",
+            "noreply@atlassian.net",
+            "jira@",
+            "noreply@notion.so",
+            "mailer-daemon",
+            "postmaster@",
+            "do-not-reply",
+            "donotreply",
+        }
+        _skip_subject_keywords = [
+            "otp", "one-time password", "verification code",
+            "verify your email", "confirm your email",
+            "order delivered", "delivery update", "out for delivery",
+            "your order has been", "shipment", "tracking",
+            "payment receipt", "invoice", "subscription renewed",
+            "password reset", "reset your password",
+            "sign-in attempt", "new login",
+            "unsubscribe", "newsletter",
+            "promotional", "sale", "discount", "offer",
+            "brocade", "silk suit", "cotton fabric",  # shopping
+            "prize pool", "apply today",  # recruitment spam
+            "saved:", "up to",  # deal emails
+            "ipo", "asba", "funds/securities",  # stock/trading automated
+            "2-step verification", "verification turned on",  # security notifications
+            "data pipeline",  # automated alerts
+            "codeforces", "rated for div",  # competitive programming notifications
+            "docker", "ready for action",  # product onboarding
+        ]
 
         for msg_ref in messages:
             try:
@@ -222,13 +258,31 @@ class GoogleWorkspaceConnector(BaseConnector):
                     sender_email = from_header.strip()
                     sender_name = ""
 
+                # Skip automated service emails that are better handled by their
+                # native connectors (GitHub notifications, JIRA, Linear, etc.)
+                if any(skip in sender_email.lower() for skip in _skip_senders):
+                    continue
+
+                # Skip transactional/no-action emails (OTPs, deliveries, receipts)
+                subject_lower = subject.lower()
+                if any(kw in subject_lower for kw in _skip_subject_keywords):
+                    continue
+
+                # Skip emails sent BY the user (replies) - we only want received emails
+                # Check if sender matches the user's own email patterns
+                if sender_email and (
+                    sender_email.lower() == 'anshsaxena743@gmail.com'
+                    or 'ansh' in sender_email.lower().split('@')[0]
+                ):
+                    continue
+
                 snippet = msg.get("snippet", "")
                 internal_date = msg.get("internalDate", "0")
                 timestamp_str = datetime.fromtimestamp(int(internal_date) / 1000, UTC).isoformat()
 
                 chunks.append(
                     {
-                        "id": str(uuid.uuid4()),
+                        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"gmail:{msg['id']}")),
                         "source_id": msg["id"],
                         "type": "email",
                         "text": f"{subject}\n{snippet}",
@@ -270,18 +324,23 @@ class GoogleWorkspaceConnector(BaseConnector):
     def _sync_calendar(
         self, service: Any, since: datetime
     ) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
-        """Sync Google Calendar events since the given datetime.
+        """Sync Google Calendar events — only today and tomorrow.
 
         Returns:
             A 3-tuple of (result_dict, chunks_list, neo4j_data_list).
             neo4j_data_list contains dicts with keys needed to call upsert_meeting_node.
         """
+        # Only fetch events for today and tomorrow (actionable timeframe)
+        today_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        tomorrow_end = today_start + timedelta(days=2)
+
         events_result = (
             service.events()
             .list(
                 calendarId="primary",
-                timeMin=since.isoformat(),
-                maxResults=50,
+                timeMin=today_start.isoformat(),
+                timeMax=tomorrow_end.isoformat(),
+                maxResults=30,
                 singleEvents=True,
                 orderBy="startTime",
             )
@@ -292,7 +351,23 @@ class GoogleWorkspaceConnector(BaseConnector):
         chunks: list[dict[str, Any]] = []
         neo4j_data: list[dict[str, Any]] = []
 
+        # Skip birthday/anniversary events and all-day recurring noise
+        _skip_keywords = ["birthday", "anniversary", "happy birthday"]
+
         for event in events:
+            summary = event.get("summary", "")
+
+            # Skip birthday/anniversary events
+            if any(kw in summary.lower() for kw in _skip_keywords):
+                continue
+
+            # Skip events from the "Birthdays" or "Contacts" calendar source
+            organizer = event.get("organizer", {})
+            if "birthday" in organizer.get("displayName", "").lower():
+                continue
+            if event.get("eventType") == "birthday":
+                continue
+
             start_time = event.get("start", {}).get(
                 "dateTime", event.get("start", {}).get("date", "")
             )
@@ -302,7 +377,7 @@ class GoogleWorkspaceConnector(BaseConnector):
 
             chunks.append(
                 {
-                    "id": str(uuid.uuid4()),
+                    "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"gcal:{event['id']}")),
                     "source_id": event["id"],
                     "type": "calendar",
                     "text": f"{event.get('summary', '')}\n{event.get('description', '')}",
@@ -330,19 +405,100 @@ class GoogleWorkspaceConnector(BaseConnector):
 
         return {"synced": synced, "failed": 0, "skipped": 0}, chunks, neo4j_data
 
+    def _sync_tasks(
+        self, service: Any
+    ) -> tuple[dict[str, int], list[dict[str, Any]]]:
+        """Sync Google Tasks — fetch all tasks from all task lists.
+
+        Returns:
+            A 2-tuple of (result_dict, chunks_list).
+        """
+        synced = 0
+        chunks: list[dict[str, Any]] = []
+
+        try:
+            # Get all task lists
+            tasklists_result = service.tasklists().list(maxResults=10).execute()
+            tasklists = tasklists_result.get("items", [])
+
+            for tasklist in tasklists:
+                tasklist_id = tasklist["id"]
+                tasklist_title = tasklist.get("title", "My Tasks")
+
+                # Get ALL tasks from this list (completed and incomplete)
+                tasks_result = (
+                    service.tasks()
+                    .list(
+                        tasklist=tasklist_id,
+                        showCompleted=True,
+                        showHidden=True,
+                        maxResults=100,
+                    )
+                    .execute()
+                )
+                tasks = tasks_result.get("items", [])
+
+                for task in tasks:
+                    title = task.get("title", "")
+                    if not title.strip():
+                        continue
+
+                    notes = task.get("notes", "")
+                    due = task.get("due", "")
+                    updated = task.get("updated", datetime.now(UTC).isoformat())
+                    status = task.get("status", "needsAction")
+
+                    text = f"Task: {title}"
+                    if notes:
+                        text += f"\n{notes}"
+                    if status == "completed":
+                        text += "\n[COMPLETED]"
+
+                    chunks.append(
+                        {
+                            "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"gtask:{task['id']}")),
+                            "source_id": task["id"],
+                            "type": "task",
+                            "text": text.strip(),
+                            "timestamp": due if due else updated,
+                            "metadata": {
+                                "tasklist": tasklist_title,
+                                "due": due,
+                                "url": task.get("selfLink", ""),
+                                "status": status,
+                            },
+                        }
+                    )
+                    synced += 1
+                    logger.debug("Task synced", task_id=task.get("id"))
+
+        except HttpError as e:
+            if e.resp.status in (403, 401):
+                logger.warning("Google Tasks access denied - scope may need re-granting: %s", str(e))
+            else:
+                logger.warning("Google Tasks sync error: %s", str(e))
+        except Exception as e:
+            logger.warning("Google Tasks sync error: %s", str(e))
+
+        return {"synced": synced, "failed": 0, "skipped": 0}, chunks
+
     async def sync(self) -> dict[str, int]:
-        """Sync Gmail + Calendar from the past 7 days."""
+        """Sync Gmail + Calendar + Tasks from the past 7 days."""
         creds = await self._load_credentials()
         since = datetime.now(UTC) - timedelta(days=7)
 
         gmail_service = build("gmail", "v1", credentials=creds)
         calendar_service = build("calendar", "v3", credentials=creds)
+        tasks_service = build("tasks", "v1", credentials=creds)
 
         gmail_result, gmail_chunks, gmail_neo4j = await asyncio.to_thread(
             self._sync_gmail, gmail_service, since
         )
         cal_result, cal_chunks, cal_neo4j = await asyncio.to_thread(
             self._sync_calendar, calendar_service, since
+        )
+        tasks_result, tasks_chunks = await asyncio.to_thread(
+            self._sync_tasks, tasks_service
         )
 
         # Write Neo4j nodes asynchronously (failures are silently logged inside helpers)
@@ -372,13 +528,13 @@ class GoogleWorkspaceConnector(BaseConnector):
         )
 
         # Dispatch all chunks to Qdrant via Celery embedding task
-        all_chunks = gmail_chunks + cal_chunks
+        all_chunks = gmail_chunks + cal_chunks + tasks_chunks
         if all_chunks:
             batch_embed_chunks.delay(str(self.user_id), all_chunks)
 
         total = {
-            "synced": gmail_result["synced"] + cal_result["synced"],
-            "failed": gmail_result["failed"] + cal_result["failed"],
+            "synced": gmail_result["synced"] + cal_result["synced"] + tasks_result["synced"],
+            "failed": gmail_result["failed"] + cal_result["failed"] + tasks_result["failed"],
             "skipped": 0,
         }
         logger.info("Google Workspace sync complete", **total, user_id=str(self.user_id))

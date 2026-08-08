@@ -1,4 +1,7 @@
-import { apiClient, withIdempotencyKey } from "./client";
+/**
+ * Atlas — Connectors API (local-first).
+ * In desktop mode, reads configured status from local token store or localStorage.
+ */
 
 export type ConnectorProvider = "google_workspace" | "github" | "local_fs" | "slack" | "notion" | "jira" | "linear";
 
@@ -11,42 +14,52 @@ export interface ConnectorResponse {
   created_at: string;
 }
 
-export interface SyncTriggerResponse {
-  task_id: string;
-  connector_id: string;
-  provider: ConnectorProvider;
-  message: string;
-}
+const CONNECTOR_IDS: ConnectorProvider[] = ["google_workspace", "github", "slack", "notion", "local_fs"];
 
 export const connectorsAPI = {
   async listConnectors(): Promise<ConnectorResponse[]> {
-    const { data } = await apiClient.get<ConnectorResponse[]>("/connectors");
-    return data;
-  },
+    const configuredSet = new Set<ConnectorProvider>();
 
-  async createConnector(provider: ConnectorProvider, displayName?: string): Promise<ConnectorResponse> {
-    const { data } = await apiClient.post<ConnectorResponse>(
-      "/connectors",
-      { provider, display_name: displayName },
-    );
-    return data;
-  },
-
-  async triggerSync(provider: ConnectorProvider): Promise<SyncTriggerResponse> {
-    const { data } = await apiClient.post<SyncTriggerResponse>(
-      `/connectors/${provider}/sync`,
-      {},
-      { headers: withIdempotencyKey() },
-    );
-    return data;
-  },
-
-  async initiateOAuth(provider: "google" | "github"): Promise<void> {
-    const { data } = await apiClient.get<{ auth_url: string }>(
-      `/auth/oauth/${provider}/initiate`
-    );
-    if (typeof window !== "undefined") {
-      window.location.href = data.auth_url;
+    // Check Electron token store
+    if (typeof window !== "undefined" && window.atlasElectron?.tokenStore) {
+      try {
+        const configured = await window.atlasElectron.tokenStore.listConfigured();
+        for (const provider of configured) {
+          if (CONNECTOR_IDS.includes(provider as ConnectorProvider)) {
+            configuredSet.add(provider as ConnectorProvider);
+          }
+        }
+      } catch {
+        // Fall through to localStorage check
+      }
     }
+
+    // Also check localStorage (merges with token store results)
+    if (typeof window !== "undefined") {
+      for (const id of CONNECTOR_IDS) {
+        if (configuredSet.has(id)) continue;
+        const stored = localStorage.getItem(`atlas_connector_${id}`);
+        if (stored) {
+          try {
+            const parsed = JSON.parse(stored);
+            const hasValue = Object.values(parsed).some((v) => v && String(v).trim());
+            if (hasValue) {
+              configuredSet.add(id);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    return Array.from(configuredSet).map((id) => ({
+      id,
+      provider: id,
+      status: "active",
+      display_name: null,
+      external_account_id: null,
+      created_at: new Date().toISOString(),
+    }));
   },
 };

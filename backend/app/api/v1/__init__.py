@@ -60,21 +60,53 @@ async def omni_search(
     payload: OmniSearchRequest,
     current_user: User = Depends(get_current_user),
 ) -> OmniSearchResponse:
-    """
-    Run hybrid semantic search (vector + graph) across all user's connected sources.
-
-    Target: < 200ms for cached results, < 2.5s for full RAG pipeline.
-    """
     start = time.perf_counter()
 
-    state = await run_atlas_pipeline(
-        user_input=payload.query,
-        user_id=current_user.id,
-        extra_state={"intent": "search"},
-    )
+    # Try the full AI pipeline first, fall back to direct vector search
+    try:
+        state = await run_atlas_pipeline(
+            user_input=payload.query,
+            user_id=current_user.id,
+            extra_state={"intent": "search"},
+        )
+        context_items = state.get("context", [])
+    except Exception:
+        # Fallback: direct vector search without AI rewriting
+        context_items = []
+
+    # If AI pipeline returned nothing, do direct semantic search with smart filtering
+    if not context_items:
+        from sentence_transformers import SentenceTransformer
+        from app.infrastructure.qdrant_client import semantic_search
+
+        _embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+        query_lower = payload.query.lower()
+
+        # Detect source filter from natural language
+        source_filter = None
+        if any(kw in query_lower for kw in ["email", "mail", "gmail", "inbox"]):
+            source_filter = "email"
+        elif any(kw in query_lower for kw in ["pr", "pull request", "merge"]):
+            source_filter = "pr"
+        elif any(kw in query_lower for kw in ["issue", "bug", "ticket"]):
+            source_filter = "issue"
+        elif any(kw in query_lower for kw in ["meeting", "calendar", "event", "schedule"]):
+            source_filter = "calendar"
+        elif any(kw in query_lower for kw in ["task", "todo", "to-do"]):
+            source_filter = "task"
+        elif any(kw in query_lower for kw in ["file", "document", "doc"]):
+            source_filter = "document"
+
+        query_vector = _embedder.encode(payload.query).tolist()
+        context_items = await semantic_search(
+            user_id=current_user.id,
+            query_vector=query_vector,
+            limit=payload.limit,
+            score_threshold=0.2,
+            source_filter=source_filter,
+        )
 
     took_ms = (time.perf_counter() - start) * 1000
-    context_items = state.get("context", [])
 
     from app.domain.schemas import SearchResult
 
@@ -87,14 +119,14 @@ async def omni_search(
             source=item.get("payload", {}).get("source", "Atlas"),
             score=item.get("score", 0.0),
             timestamp=datetime.now(UTC),
-            source_ids=state.get("citations", []),
+            source_ids=[],
         )
         for item in context_items[: payload.limit]
     ]
 
     return OmniSearchResponse(
         original_query=payload.query,
-        rewritten_query=state.get("input", payload.query),
+        rewritten_query=payload.query,
         results=results,
         took_ms=round(took_ms, 2),
     )
@@ -169,6 +201,175 @@ async def create_connector(
     return ConnectorResponse.model_validate(connector)
 
 
+@connectors_router.delete(
+    "/{provider}",
+    status_code=status.HTTP_200_OK,
+    summary="Disconnect a connector",
+)
+async def disconnect_connector(
+    provider: ConnectorProvider = Path(...),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """
+    Disconnect a connector: set status to INACTIVE and delete OAuth tokens.
+    The connector record is kept for potential reconnection.
+    """
+    from app.domain.models.connector import Connector, ConnectorStatus
+    from app.domain.models.connector import OAuthToken
+    from app.infrastructure.database import get_session_factory
+    from sqlalchemy import select, delete as sql_delete
+
+    factory = get_session_factory()
+    async with factory() as session:
+        stmt = select(Connector).where(
+            Connector.user_id == current_user.id,
+            Connector.provider == provider,
+        )
+        result = await session.execute(stmt)
+        connector = result.scalar_one_or_none()
+
+        if not connector:
+            from fastapi import HTTPException
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No {provider.value} connector found",
+            )
+
+        # Delete OAuth tokens
+        await session.execute(
+            sql_delete(OAuthToken).where(OAuthToken.connector_id == connector.id)
+        )
+
+        # Set connector to inactive
+        connector.status = ConnectorStatus.INACTIVE
+        session.add(connector)
+        await session.commit()
+
+    return {"message": f"{provider.value} disconnected successfully"}
+
+
+@connectors_router.get(
+    "/tokens",
+    summary="Get all stored connector credentials for the user (for device sync)",
+)
+async def get_connector_tokens(
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Return all connector credentials for the authenticated user.
+    Credentials are encrypted at rest and decrypted for the response.
+    Used for syncing connector config across devices."""
+    from app.domain.models.connector import Connector, OAuthToken
+    from app.infrastructure.database import get_session_factory
+    from app.core.security import decrypt_token
+    from sqlalchemy import select
+    import json
+
+    factory = get_session_factory()
+    async with factory() as session:
+        stmt = select(Connector).where(Connector.user_id == current_user.id)
+        result = await session.execute(stmt)
+        connectors = result.scalars().all()
+
+    tokens = {}
+    async with factory() as session:
+        for connector in connectors:
+            stmt = select(OAuthToken).where(OAuthToken.connector_id == connector.id)
+            result = await session.execute(stmt)
+            token_row = result.scalar_one_or_none()
+            if token_row:
+                try:
+                    creds = {
+                        "access_token": decrypt_token(token_row.access_token),
+                    }
+                    if token_row.refresh_token:
+                        creds["refresh_token"] = decrypt_token(token_row.refresh_token)
+                    if token_row.scope:
+                        creds["scope"] = token_row.scope
+                    tokens[connector.provider.value] = creds
+                except Exception:
+                    pass  # Skip tokens that can't be decrypted
+            elif connector.display_name:
+                # For local_fs and other non-OAuth connectors, config is in display_name
+                try:
+                    tokens[connector.provider.value] = json.loads(connector.display_name)
+                except (json.JSONDecodeError, TypeError):
+                    tokens[connector.provider.value] = {"display_name": connector.display_name}
+
+    return {"tokens": tokens}
+
+
+@connectors_router.put(
+    "/tokens/{provider}",
+    summary="Store connector credentials (for device sync)",
+)
+async def put_connector_token(
+    provider: ConnectorProvider = Path(...),
+    payload: dict = {},
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Store or update connector credentials. Used when syncing from another device."""
+    import uuid as _uuid
+    from app.domain.models.connector import Connector, ConnectorStatus, OAuthToken
+    from app.infrastructure.database import get_session_factory
+    from app.core.security import encrypt_token
+    from sqlalchemy import select
+
+    factory = get_session_factory()
+    async with factory() as session:
+        # Get or create connector
+        stmt = select(Connector).where(
+            Connector.user_id == current_user.id,
+            Connector.provider == provider,
+        )
+        result = await session.execute(stmt)
+        connector = result.scalar_one_or_none()
+
+        if not connector:
+            connector = Connector(
+                id=_uuid.uuid4(),
+                user_id=current_user.id,
+                provider=provider,
+                status=ConnectorStatus.ACTIVE,
+            )
+            session.add(connector)
+            await session.flush()
+
+        # Store credentials
+        credentials = payload.get("credentials", {})
+        access_token = credentials.get("access_token") or credentials.get("personal_access_token") or credentials.get("bot_token") or credentials.get("integration_token") or credentials.get("client_id", "")
+
+        if access_token:
+            # Upsert OAuth token
+            stmt = select(OAuthToken).where(OAuthToken.connector_id == connector.id)
+            result = await session.execute(stmt)
+            token_row = result.scalar_one_or_none()
+
+            if token_row:
+                token_row.access_token = encrypt_token(access_token)
+                if credentials.get("refresh_token"):
+                    token_row.refresh_token = encrypt_token(credentials["refresh_token"])
+            else:
+                token_row = OAuthToken(
+                    id=_uuid.uuid4(),
+                    connector_id=connector.id,
+                    access_token=encrypt_token(access_token),
+                    refresh_token=encrypt_token(credentials.get("refresh_token", "")) if credentials.get("refresh_token") else None,
+                )
+                session.add(token_row)
+
+            connector.status = ConnectorStatus.ACTIVE
+        else:
+            # Non-token config (like local_fs paths)
+            import json
+            connector.display_name = json.dumps(credentials)
+            connector.status = ConnectorStatus.ACTIVE
+
+        await session.commit()
+
+    return {"message": f"{provider.value} credentials stored", "provider": provider.value}
+
+
 @connectors_router.post(
     "/{provider}/sync",
     response_model=SyncTriggerResponse,
@@ -214,6 +415,77 @@ async def trigger_sync(
         provider=provider,
         message=f"Sync job enqueued for {provider.value}. Track via WebSocket.",
     )
+
+
+
+@connectors_router.post(
+    "/local_fs/configure",
+    response_model=ConnectorResponse,
+    summary="Configure local file system connector",
+)
+async def configure_local_fs(
+    payload: dict,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+) -> ConnectorResponse:
+    """
+    Configure and activate the local file system connector.
+
+    Accepts watch_paths (list of directory paths) and an optional display_name.
+    Creates or updates the local_fs connector, stores the watch paths as JSON
+    in the connector's config, sets status to ACTIVE, and triggers a sync job.
+    """
+    import json as _json
+    import uuid as _uuid
+
+    from app.domain.models.connector import Connector, ConnectorStatus
+    from app.infrastructure.database import get_session_factory
+    from app.workers.sync_tasks import sync_connector_job
+    from sqlalchemy import select
+
+    watch_paths: list[str] = payload.get("watch_paths", [])
+    display_name: str = payload.get("display_name", "Local Files")
+
+    if not watch_paths:
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="watch_paths must contain at least one directory path",
+        )
+
+    factory = get_session_factory()
+    async with factory() as session:
+        stmt = select(Connector).where(
+            Connector.user_id == current_user.id,
+            Connector.provider == ConnectorProvider.LOCAL_FS,
+        )
+        result = await session.execute(stmt)
+        connector = result.scalar_one_or_none()
+
+        if connector:
+            # Update existing connector
+            connector.display_name = _json.dumps({"watch_paths": watch_paths, "name": display_name})
+            connector.status = ConnectorStatus.ACTIVE
+        else:
+            # Create new connector
+            connector = Connector(
+                id=_uuid.uuid4(),
+                user_id=current_user.id,
+                provider=ConnectorProvider.LOCAL_FS,
+                status=ConnectorStatus.ACTIVE,
+                display_name=_json.dumps({"watch_paths": watch_paths, "name": display_name}),
+            )
+            session.add(connector)
+
+        await session.commit()
+        await session.refresh(connector)
+
+    # Trigger background sync job
+    sync_connector_job.apply_async(args=[str(current_user.id), str(connector.id)])
+
+    return ConnectorResponse.model_validate(connector)
+
 
 
 # ── Actions Router ─────────────────────────────────────────────────────────────
