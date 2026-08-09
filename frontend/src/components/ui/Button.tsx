@@ -2,7 +2,7 @@
 
 import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
-import { type ButtonHTMLAttributes, forwardRef } from "react";
+import { type ButtonHTMLAttributes, forwardRef, useCallback, useRef } from "react";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md" | "lg";
@@ -17,7 +17,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantStyles: Record<ButtonVariant, string> = {
   primary: `
-    bg-[var(--accent)] text-white font-medium
+    bg-[var(--accent)] text-[var(--bg-primary)] font-medium
     hover:bg-[var(--accent-hover)] active:scale-[0.98]
     shadow-[0_0_12px_var(--accent-glow)]
     hover:shadow-[0_0_20px_var(--accent-glow)]
@@ -56,10 +56,27 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       className,
       children,
       disabled,
+      onClick,
       ...props
     },
     ref
   ) => {
+    const isClicking = useRef(false);
+
+    const handleClick = useCallback(
+      (e: React.MouseEvent<HTMLButtonElement>) => {
+        if (isClicking.current || disabled || isLoading) return;
+        isClicking.current = true;
+        if (onClick) {
+          onClick(e);
+        }
+        setTimeout(() => {
+          isClicking.current = false;
+        }, 300);
+      },
+      [onClick, disabled, isLoading]
+    );
+
     return (
       <motion.button
         ref={ref}
@@ -72,10 +89,11 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
           "disabled:opacity-40 disabled:cursor-not-allowed",
           variantStyles[variant],
           sizeStyles[size],
+          (isLoading || disabled) && "pointer-events-none opacity-50",
           className
         )}
         disabled={disabled || isLoading}
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        onClick={handleClick}
         {...(props as any)}
       >
         {isLoading ? (

@@ -1,176 +1,71 @@
-# Atlas — AI Desktop Command Center
-
-> **Your personal AI Chief of Staff — a privacy-first Electron desktop app.**  
-> Atlas connects your entire digital ecosystem (Gmail, GitHub, Slack, Notion, local files) into a unified AI-powered chatbot that can search, summarize, and take actions on your behalf.
-
-**100% local. No cloud. No servers. Just clone, install, and run.**
-
----
-
-## What Atlas Does
-
-- **AI Chatbot** — Ask anything about your emails, PRs, calendar, documents. Get structured answers with cards and take actions inline.
-- **Write Actions** — Reply to emails, merge PRs, post to Slack, create Notion pages — all from the chat with approval flow.
-- **Daily Briefing** — AI-generated priority feed of what needs your attention today.
-- **Local-First** — Runs Ollama locally for AI. Your data never leaves your machine.
-- **MCP Integration** — Model Context Protocol servers for each connector (Google, GitHub, Slack, Notion, Files).
+<div align="center">
+  <img src="Atlas logo1.png" alt="Atlas Logo" width="200" />
+  
+  # Atlas
+  **Your True AI Chief of Staff — 100% Local Processing, Cloud-Synced, Infinite Capability.**
+</div>
 
 ---
 
-## Quick Start
+Atlas is a Tier-1 AI personal assistant running entirely on your local machine using Ollama. It reads your email, manages your calendar, controls your GitHub, and acts on your behalf perfectly, with all the beautiful aesthetics and fluid interactions of a native macOS application.
 
-### Prerequisites
-- [Node.js](https://nodejs.org/) ≥ 20
-- [Ollama](https://ollama.ai/) (for local AI)
+## ✨ Features
 
-### 1. Clone and install
-
-```bash
-git clone https://github.com/your-org/atlas.git
-cd atlas/frontend
-npm install
-```
-
-### 2. Set up Ollama
-
-```bash
-# Install Ollama from https://ollama.ai
-ollama pull llama3:8b
-ollama pull nomic-embed-text
-```
-
-### 3. Run the app
-
-```bash
-npm run electron-dev
-```
-
-That's it! Atlas opens as a desktop app. Create an account on first launch (stored locally), then configure your connectors in Settings.
+- **Tier-1 NLP Engine**: Complex, multi-turn reasoning and implicit entity resolution.
+- **Cross-Device Cloud Sync**: Using an offline-first Supabase architecture, your conversations and integration tokens (securely encrypted) instantly sync across all your devices.
+- **Apple-Tier Aesthetic**: An incredibly smooth, responsive UI featuring permanent top-bar command palettes, `Inter` typography, and pristine Monterey-style glassmorphism.
+- **Rage-Click Defense**: A completely indestructible interface protected against overlapping layout shifts and rapid UI clicks.
 
 ---
 
-## Architecture
+## 🚀 How to Download & Use Atlas
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                    Electron Desktop Shell                            │
-│   ┌─────────────────────────────────────────────────────────────┐   │
-│   │              Next.js 15 (App Router + React)                 │   │
-│   │   Dashboard │ AI Chatbot │ Daily Briefing │ Settings        │   │
-│   └────────────────────────┬────────────────────────────────────┘   │
-│                            │ Electron IPC                            │
-│   ┌────────────────────────┼────────────────────────────────────┐   │
-│   │          Local Services (Electron Main Process)              │   │
-│   │                                                              │   │
-│   │   ┌──────────┐  ┌──────────────┐  ┌────────────────────┐   │   │
-│   │   │  Ollama  │  │  MCP Servers │  │  LangGraph Engine  │   │   │
-│   │   │ (LLM AI) │  │  (Connectors)│  │  (Orchestrator)    │   │   │
-│   │   └──────────┘  └──────────────┘  └────────────────────┘   │   │
-│   │                                                              │   │
-│   │   ┌──────────────────────────────────────────────────────┐  │   │
-│   │   │  SQLite (userData) — Auth, Conversations, Config     │  │   │
-│   │   └──────────────────────────────────────────────────────┘  │   │
-│   └──────────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────────┘
-```
+You do not need to be a developer to run Atlas. Just follow this step-by-step tutorial:
 
----
+### Step 1: Download the App
+1. Navigate to the [Releases](../../releases) tab on this GitHub repository.
+2. Download the latest installer for your operating system (e.g., `Atlas-Setup.exe` for Windows, `.dmg` for Mac).
+3. Double-click to install and launch Atlas.
 
-## Configuring Connectors
+### Step 2: The Onboarding Wizard
+1. The first time you launch Atlas, it will verify your system.
+2. **If you do not have an AI engine installed**, a beautiful glassmorphism wizard will pop up and guide you through downloading **Ollama** in one click.
+3. Once Ollama is running in the background, Atlas will instantly connect to it.
 
-Go to **Settings → Integrations** in the app and provide credentials for each service:
+### Step 3: Connect Your Digital Life
+1. Log into Atlas using your email. Your secure session will initialize the cloud sync.
+2. Open the **Settings** menu.
+3. You will see colored icons for integrations like **Gmail**, **Notion**, and **GitHub**. Click them to authenticate.
+4. *Security Note:* When you connect an integration, your OAuth tokens are instantly encrypted before being stored, ensuring complete privacy.
 
-| Connector | What to provide | Where to get it |
-|-----------|----------------|-----------------|
-| **Google Workspace** | Client ID + Client Secret | [Google Cloud Console](https://console.cloud.google.com/) → APIs & Services → Credentials |
-| **GitHub** | Personal Access Token | [GitHub Settings](https://github.com/settings/tokens) → Generate new token (scopes: `repo`, `user`) |
-| **Slack** | Bot Token (`xoxb-...`) | [Slack API](https://api.slack.com/apps) → Create App → Install → Bot Token |
-| **Notion** | Integration Token (`secret_...`) | [Notion Integrations](https://www.notion.so/my-integrations) → Create Integration |
-| **Local Files** | Directory paths | Just enter paths to folders you want Atlas to index |
+### Step 4: Talk to Your Chief of Staff
+1. Go to the **Chat** tab.
+2. Use the permanent **Top-Bar Command Palette** to navigate or issue quick commands.
+3. Type natural language commands like: *"Read my latest emails from Sarah, and draft a polite decline."*
+4. Enjoy your new life with a perfectly synced, hyper-intelligent assistant.
 
 ---
 
-## Project Structure
+## 🛠️ Developer Deployment (GitHub Actions)
 
-```
-atlas/
-├── frontend/                   # The entire app (Electron + Next.js)
-│   ├── src/
-│   │   ├── app/                # Pages: dashboard, chat, briefing, settings, profile
-│   │   ├── components/         # UI components, layout, icons
-│   │   ├── lib/                # Stores (Zustand), API clients, utilities
-│   │   └── types/              # TypeScript declarations
-│   ├── electron/
-│   │   ├── main.ts             # Electron main process
-│   │   ├── preload.ts          # Context bridge (secure IPC)
-│   │   └── services/           # Ollama, MCP manager, orchestrator, local DB
-│   └── public/                 # Static assets (logo, favicon)
-│
-├── backend/                    # Optional: FastAPI backend (for advanced/dev use)
-└── README.md
-```
+If you are modifying Atlas or want to release a new version for your users, the deployment is entirely automated via GitHub Actions.
 
----
+### Environment Variables & Secrets
+To enable the Cloud Sync (Supabase) architecture for your end-users, you must provide the GitHub Actions runner with your Supabase credentials so they can be baked into the `.exe`.
 
-## Key Commands
+1. Go to your GitHub Repository **Settings** > **Secrets and variables** > **Actions**.
+2. Click **New repository secret**.
+3. Add the following secrets:
+   - `NEXT_PUBLIC_SUPABASE_URL`: Your Supabase project URL.
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`: Your Supabase Anon Key.
+   - *(Any other integration Client IDs, if necessary).*
 
-```bash
-cd frontend
-
-npm run electron-dev          # Run desktop app in development
-npm run electron-build        # Build production installer
-npm run dev                   # Run Next.js only (UI development)
-npm run build                 # Build static export
-npm test                      # Run tests
-```
-
----
-
-## Building for Distribution
-
-```bash
-cd frontend
-npm run electron-build
-```
-
-Produces platform-specific installers in `frontend/release/`:
-- **Windows**: `.exe` installer
-- **macOS**: `.dmg` disk image
-- **Linux**: `.AppImage` and `.deb`
-
----
-
-## How It Works
-
-1. **You ask a question** in the AI Chat (e.g., "What emails did Sarah send me this week?")
-2. **Atlas classifies intent** locally using Ollama (search, action, or general chat)
-3. **MCP servers fetch data** from your connected services (Gmail, GitHub, etc.) using your stored tokens
-4. **Ollama generates a response** with the fetched context, streaming tokens in real-time
-5. **If an action is needed** (reply, merge, etc.), Atlas shows an approval card — nothing executes without your explicit OK
-
----
-
-## Security & Privacy
-
-- **Zero cloud dependency** — AI runs locally via Ollama, no data sent to OpenAI/Anthropic
-- **Tokens stored locally** — OAuth credentials and API keys stored in your OS app data folder
-- **Per-user isolation** — SQLite database in Electron userData, sandboxed
-- **Electron security** — contextIsolation + sandbox enabled, no nodeIntegration in renderer
-- **No telemetry** — Zero analytics, zero tracking, zero phone-home
-
----
-
-## Tech Stack
-
-- **Frontend**: Next.js 15, React 18, Tailwind CSS, Framer Motion, Zustand
-- **Desktop**: Electron 36, electron-builder
-- **AI**: Ollama (llama3:8b, nomic-embed-text)
-- **Connectors**: MCP (Model Context Protocol) stdio servers
-- **Storage**: SQLite (better-sqlite3)
-- **Language**: TypeScript throughout
-
----
-
-## License
-
-MIT © 2026 Atlas
+### Releasing a New Version
+Once your secrets are set:
+1. Push your code to the `main` branch.
+2. Create and push a new git tag (e.g., `v2.0.0`):
+   ```bash
+   git tag v2.0.0
+   git push origin v2.0.0
+   ```
+3. GitHub Actions will automatically spin up Windows, Mac, and Linux runners, cross-compile the application, and publish the `.exe`, `.dmg`, and `.AppImage` files to your Releases page!

@@ -1,11 +1,53 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { conversationSyncAPI } from "../api/conversation-sync";
+
+// ── Shared Types (exported for use in chat page) ────────────────────────────
+
+export interface SearchResult {
+  id: string;
+  type: string;
+  title: string;
+  excerpt: string;
+  source: string;
+  score: number;
+  url?: string;
+  timestamp: string;
+}
+
+export interface ActionSuggestion {
+  id: string;
+  type: string;
+  label: string;
+  preview: string;
+  status: "pending" | "approved" | "rejected";
+}
+
+export interface ToolExecution {
+  id: string;
+  server: string;
+  tool: string;
+  status: "executing" | "done" | "failed";
+  errorMessage?: string;
+}
+
+export interface DraftData {
+  executionId: string;
+  actionType: string;
+  fields: Record<string, string>;
+  status: "generating" | "pending" | "approved" | "rejected" | "executing" | "done" | "failed";
+  errorMessage?: string;
+}
 
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   timestamp: string;
+  results?: SearchResult[];
+  actions?: ActionSuggestion[];
+  toolExecutions?: ToolExecution[];
+  draft?: DraftData;
 }
 
 export interface Conversation {
@@ -36,9 +78,58 @@ function generateId(): string {
   return `conv_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
+const syncTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+
+/** Fire-and-forget background sync to cloud backend */
+function backgroundSync(conversationId: string, getState: () => ChatState): void {
+  // Debounce: wait 1s after last change before syncing per conversation
+  if (syncTimers[conversationId]) clearTimeout(syncTimers[conversationId]);
+  syncTimers[conversationId] = setTimeout(() => {
+    const state = getState();
+    const conv = state.conversations.find((c) => c.id === conversationId);
+    if (!conv) {
+      delete syncTimers[conversationId];
+      return;
+    }
+    const messages = (state.messages[conversationId] || []).map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      timestamp: m.timestamp,
+      results: m.results,
+      actions: m.actions,
+      toolExecutions: m.toolExecutions,
+      draft: m.draft,
+    }));
+    conversationSyncAPI.syncConversation({
+      id: conv.id,
+      title: conv.title,
+      last_message: conv.lastMessage,
+      messages,
+    }).catch(err => {
+      console.error("Background sync error:", err);
+    }).finally(() => {
+      delete syncTimers[conversationId];
+    });
+  }, 1000);
+}
+
+function deepEqual(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!keysB.includes(key) || !deepEqual(a[key], b[key])) return false;
+  }
+  return true;
+}
+
 export const useChatStore = create<ChatState>()(
   persist(
-    (set, _get) => ({
+    (set, get) => ({
       // ── State ───────────────────────────────────────────────────────
       conversations: [],
       activeConversationId: null,
@@ -58,6 +149,7 @@ export const useChatStore = create<ChatState>()(
           activeConversationId: id,
           messages: { ...state.messages, [id]: [] },
         }));
+        backgroundSync(id, get);
         return id;
       },
 
@@ -78,16 +170,41 @@ export const useChatStore = create<ChatState>()(
       },
 
       updateConversationTitle: (id: string, title: string) => {
-        set((state) => ({
-          conversations: state.conversations.map((c) =>
-            c.id === id ? { ...c, title } : c
-          ),
-        }));
+        set((state) => {
+          const conv = state.conversations.find((c) => c.id === id);
+          if (conv && conv.title === title) return state;
+          
+          return {
+            conversations: state.conversations.map((c) =>
+              c.id === id ? { ...c, title } : c
+            ),
+          };
+        });
       },
 
       addMessage: (conversationId: string, message: ChatMessage) => {
         set((state) => {
           const existing = state.messages[conversationId] || [];
+          const index = existing.findIndex((m) => m.id === message.id);
+
+          if (index !== -1) {
+            if (deepEqual(existing[index], message)) {
+              return state;
+            }
+            const updatedMessages = [...existing];
+            updatedMessages[index] = message;
+
+            const updatedConversations = state.conversations.map((c) =>
+              c.id === conversationId
+                ? { ...c, lastMessage: message.content.slice(0, 100) }
+                : c
+            );
+            return {
+              messages: { ...state.messages, [conversationId]: updatedMessages },
+              conversations: updatedConversations,
+            };
+          }
+
           const updatedConversations = state.conversations.map((c) =>
             c.id === conversationId
               ? { ...c, lastMessage: message.content.slice(0, 100) }
@@ -98,6 +215,7 @@ export const useChatStore = create<ChatState>()(
             conversations: updatedConversations,
           };
         });
+        backgroundSync(conversationId, get);
       },
 
       clearMessages: (conversationId: string) => {
@@ -108,12 +226,17 @@ export const useChatStore = create<ChatState>()(
     }),
     {
       name: "atlas-conversations",
-      // Persist conversations list and messages to localStorage
+      // Persist conversations list and messages (including card data) to localStorage
       partialize: (state) => ({
         conversations: state.conversations,
         activeConversationId: state.activeConversationId,
         messages: state.messages,
       }),
+      onRehydrateStorage: () => (state, error) => {
+        if (error) {
+          console.error("Rehydration error:", error);
+        }
+      },
     }
   )
 );

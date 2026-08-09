@@ -35,6 +35,7 @@ interface AtlasElectronAPI {
   openExternal: (url: string) => Promise<void>;
   setTheme: (theme: "dark" | "light") => Promise<void>;
   selectDirectory: () => Promise<string[]>;
+  parseFile: (filePath: string) => Promise<{ type: 'text' | 'image', content: string, mimeType?: string, filename: string }>;
   onToggleCommandBar: (callback: () => void) => () => void;
   checkOllamaHealth: () => Promise<{ available: boolean; models?: string[] }>;
   sendChatMessage: (messages: Array<{ role: string; content: string }>, model?: string) => Promise<void>;
@@ -44,14 +45,17 @@ interface AtlasElectronAPI {
   executeWorkflow: (prompt: string, conversationId?: string) => Promise<void>;
   approveAction: (executionId: string) => Promise<void>;
   rejectAction: (executionId: string) => Promise<void>;
+  abortWorkflow: () => Promise<void>;
   onWorkflowStream: (cb: (token: string) => void) => () => void;
   onWorkflowApprovalNeeded: (cb: (data: unknown) => void) => () => void;
   onWorkflowToolExecuting: (cb: (data: unknown) => void) => () => void;
   onWorkflowComplete: (cb: (data: unknown) => void) => () => void;
+  onWorkflowDraftReady: (cb: (data: unknown) => void) => () => void;
   listConversations: () => Promise<unknown[]>;
   getConversationHistory: (id: string, limit?: number) => Promise<unknown[]>;
   localAuth: AtlasLocalAuthAPI;
   tokenStore: AtlasTokenStoreAPI;
+  startGoogleOAuth: (clientId: string, clientSecret: string) => Promise<{ success: boolean; tokens?: any; error?: string }>;
 }
 
 declare global {

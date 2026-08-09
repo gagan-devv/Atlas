@@ -20,6 +20,7 @@ export interface ClassificationResult {
   intent: Intent;
   confidence: number;
   extractedParams: Record<string, unknown>;
+  correctedQuery?: string;
 }
 
 // ── Classification System Prompt ───────────────────────────────────────────────
@@ -31,7 +32,9 @@ const CLASSIFICATION_SYSTEM_PROMPT = `You are an intent classifier for a persona
 - "chat": General conversation, questions about the system, help requests, or anything else. Examples: "how does this work?", "what can you do?", "tell me about...", "explain X"
 
 Respond with ONLY a JSON object in this exact format (no markdown, no explanation):
-{"intent": "search|action|chat", "confidence": 0.0-1.0, "params": {}}
+{"intent": "search|action|chat", "confidence": 0.0-1.0, "params": {}, "correctedQuery": "..."}
+
+The "correctedQuery" field MUST fix all spelling mistakes, grammatical errors, and expand colloquialisms (e.g. 'tmrw' -> 'tomorrow', 'u' -> 'you') from the original user input. Keep the original meaning intact.
 
 The "params" field should extract any relevant entities:
 - For search: {"query": "...", "source": "email|calendar|github|files|slack|notion"}
@@ -40,13 +43,13 @@ The "params" field should extract any relevant entities:
 
 Examples:
 User: "Find emails from John about the quarterly report"
-{"intent": "search", "confidence": 0.95, "params": {"query": "quarterly report from John", "source": "email"}}
+{"intent": "search", "confidence": 0.95, "params": {"query": "quarterly report from John", "source": "email"}, "correctedQuery": "Find emails from John about the quarterly report"}
 
 User: "Merge PR #123 on the atlas repo"
-{"intent": "action", "confidence": 0.98, "params": {"action": "merge_pr", "target": "PR #123", "details": "atlas repo"}}
+{"intent": "action", "confidence": 0.98, "params": {"action": "merge_pr", "target": "PR #123", "details": "atlas repo"}, "correctedQuery": "Merge PR #123 on the atlas repo"}
 
-User: "What can you help me with?"
-{"intent": "chat", "confidence": 0.9, "params": {}}`;
+User: "What can u help me with tmrw?"
+{"intent": "chat", "confidence": 0.9, "params": {}, "correctedQuery": "What can you help me with tomorrow?"}`;
 
 // ── Keyword-based Fallback Classifier ──────────────────────────────────────────
 
@@ -74,17 +77,48 @@ const SEARCH_KEYWORDS = [
   "unread",
   "upcoming",
   "calendar",
-  "schedule",
   "emails from",
   "emails about",
   "messages from",
   "notifications",
+  "summarize",
+  "summary",
+  "brief",
+  "overview",
+  "digest",
+  "today",
+  "yesterday",
+  "emails",
+  "inbox",
+  "meetings",
+  "prs",
+  "pull requests",
+  "issues",
+  "repos",
+  "files",
+  "documents",
+  "tell me",
+  "give me",
+  "how many",
+  "task",
+  "tasks",
+  "to do",
+  "pending",
+  "due",
 ];
 
+// NOTE: Some keywords (e.g. 'email', 'message', 'post') intentionally appear in both
+// ACTION_KEYWORDS here and TOOL_ROUTING in orchestrator.ts. This is safe because:
+// - classifyWithKeywords tie-breaks in favor of 'action' intent (action is more specific)
+// - resolveTools() in orchestrator.ts filters by READONLY_TOOLS vs DESTRUCTIVE_TOOLS
+//   based on the classified intentType, so the same keyword produces search tools for
+//   search intent and action tools for action intent.
 const ACTION_KEYWORDS = [
   "send",
   "reply",
   "respond",
+  "mail",
+  "email",
   "merge",
   "close",
   "open",
@@ -111,6 +145,8 @@ const ACTION_KEYWORDS = [
   "schedule",
   "book",
   "cancel",
+  "notify",
+  "message",
 ];
 
 /**
@@ -139,9 +175,9 @@ function classifyWithKeywords(input: string): ClassificationResult {
       actionScore += 1;
     }
   }
-  // Boost if input starts with an imperative verb
-  if (/^(send|reply|merge|close|create|delete|post|write|forward|approve|reject|update|edit|move|add|push)\b/.test(lower)) {
-    actionScore += 2;
+  // Boost if input starts with an imperative verb — strong action signal
+  if (/^(send|reply|mail|email|merge|close|create|delete|post|write|forward|approve|reject|update|edit|move|add|push|schedule|book|notify|message)\b/.test(lower)) {
+    actionScore += 3;
   }
 
   // Determine winner
@@ -167,7 +203,15 @@ function classifyWithKeywords(input: string): ClassificationResult {
     };
   }
 
-  // Tie — default to chat
+  // Tie — favor action (it's more specific/intentional than search)
+  if (actionScore === searchScore && actionScore > 0) {
+    return {
+      intent: "action",
+      confidence: Math.min(0.4 + actionScore * 0.15, 0.85),
+      extractedParams: { action: input },
+    };
+  }
+
   return { intent: "chat", confidence: 0.4, extractedParams: {} };
 }
 
@@ -211,6 +255,7 @@ async function classifyWithOllama(input: string): Promise<ClassificationResult> 
       intent,
       confidence: typeof parsed.confidence === "number" ? parsed.confidence : 0.7,
       extractedParams: parsed.params || {},
+      correctedQuery: parsed.correctedQuery,
     };
   } catch (error) {
     console.warn("[Intent Classifier] Ollama classification failed, using keyword fallback:", error);
@@ -228,27 +273,40 @@ const HEALTH_CHECK_INTERVAL_MS = 30_000; // Re-check every 30 seconds
 /**
  * Classify user input into an intent.
  *
- * Uses Ollama when available for high-accuracy classification.
- * Falls back to keyword-based classification when Ollama is unavailable.
+ * Uses Ollama for intelligent context-aware classification.
+ * Falls back to keyword-based if Ollama is unavailable.
  */
 export async function classifyIntent(input: string): Promise<ClassificationResult> {
   if (!input.trim()) {
     return { intent: "unknown", confidence: 0, extractedParams: {} };
   }
 
-  // Check Ollama availability (with caching)
-  const now = Date.now();
-  if (ollamaAvailableCache === null || now - lastHealthCheck > HEALTH_CHECK_INTERVAL_MS) {
-    ollamaAvailableCache = await checkOllamaHealth();
-    lastHealthCheck = now;
+  // First try keyword classification — if it's very confident (high score), use it directly
+  const keywordResult = classifyWithKeywords(input);
+  if (keywordResult.confidence >= 0.75) {
+    return keywordResult;
   }
 
-  if (ollamaAvailableCache) {
-    return classifyWithOllama(input);
+  // For ambiguous cases, use Ollama for smarter classification
+  // Use cached health status to avoid a network round-trip on every call
+  try {
+    const now = Date.now();
+    if (ollamaAvailableCache === null || (now - lastHealthCheck) >= HEALTH_CHECK_INTERVAL_MS) {
+      // Cache expired or never set — do a real health check
+      ollamaAvailableCache = await checkOllamaHealth();
+      lastHealthCheck = now;
+    }
+    if (ollamaAvailableCache) {
+      return await classifyWithOllama(input);
+    }
+  } catch {
+    // If Ollama call itself fails, mark as unavailable for next interval
+    ollamaAvailableCache = false;
+    lastHealthCheck = Date.now();
   }
 
-  // Fallback to keyword-based classification
-  return classifyWithKeywords(input);
+  // Fallback to keyword result
+  return keywordResult;
 }
 
 /**
@@ -259,3 +317,70 @@ export function resetClassifierCache(): void {
   ollamaAvailableCache = null;
   lastHealthCheck = 0;
 }
+
+/**
+ * Resolve ambiguous pronouns in the user input using conversation history.
+ */
+export async function resolveEntities(input: string, history: {role: string, content: string}[]): Promise<string> {
+  const ambiguousRegex = /\b(it|them|him|her|that|this|he|she)\b/i;
+  if (!ambiguousRegex.test(input) || history.length === 0) {
+    return input;
+  }
+
+  const recentHistory = history.slice(-5);
+  const historyText = recentHistory.map(m => `${m.role}: ${m.content}`).join("\n");
+  
+  const systemPrompt = `You are a helpful assistant. The user just said something containing an ambiguous pronoun (it, them, him, her, that, this, etc.). 
+Based on the conversation history, replace the pronoun with the concrete noun it refers to. 
+Output ONLY the rewritten sentence, with no quotes, no explanation, and no extra text. Keep the original intent intact.`;
+
+  const messages = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: `History:\n${historyText}\n\nUser input: ${input}` }
+  ];
+
+  let fullResponse = "";
+  try {
+    for await (const token of streamChat(messages)) {
+      fullResponse += token;
+    }
+    return fullResponse.trim() || input;
+  } catch (err) {
+    return input;
+  }
+}
+
+/**
+ * Detects if a user input contains multiple actionable requests and splits them.
+ */
+export async function splitMultiIntent(input: string): Promise<string[]> {
+  if (!/\b(and|then|also)\b/i.test(input)) {
+    return [input];
+  }
+
+  const systemPrompt = `You are a prompt splitter. If the user's input contains multiple distinct actionable requests or questions, split them into a JSON array of separate strings. If it's a single request, return an array with just that one string. Do not split compound objects (e.g. 'cats and dogs' is one search). Output ONLY a valid JSON array of strings, nothing else.`;
+
+  const messages = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: input }
+  ];
+
+  let fullResponse = "";
+  try {
+    for await (const token of streamChat(messages)) {
+      fullResponse += token;
+    }
+    
+    const jsonMatch = fullResponse.match(/\[[\s\S]*\]/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]);
+      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === "string") {
+        return parsed;
+      }
+    }
+    return [input];
+  } catch (err) {
+    return [input];
+  }
+}
+

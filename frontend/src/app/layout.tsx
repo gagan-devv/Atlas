@@ -13,17 +13,21 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  title: "Atlas — Personal Command Center",
+  title: "Atlas",
   description:
     "Atlas is the world's first AI Chief of Staff for knowledge workers. Connect Gmail, GitHub, Slack, and more into a single unified briefing.",
   keywords: ["AI", "productivity", "knowledge management", "personal assistant"],
   authors: [{ name: "Atlas" }],
   openGraph: {
-    title: "Atlas — Personal Command Center",
+    title: "Atlas",
     description: "Your AI Chief of Staff — unified, prioritized, proactive.",
     type: "website",
   },
 };
+
+import { OnboardingWizard } from "@/components/layout/OnboardingWizard";
+import { ErrorBoundary } from "@/components/layout/ErrorBoundary";
+import { OfflineBanner } from "@/components/ui/OfflineBanner";
 
 export default function RootLayout({
   children,
@@ -37,7 +41,8 @@ export default function RootLayout({
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta name="theme-color" content="#09090b" />
       </head>
-      <body className={inter.className}>
+      <body className={`${inter.className} antialiased`}>
+        <OfflineBanner />
         {/* Skip to main content — WCAG 2.1 AA */}
         <a
           href="#main-content"
@@ -47,9 +52,13 @@ export default function RootLayout({
         </a>
 
         <Providers>
-          <AppShell>
-            {children}
-          </AppShell>
+          <ErrorBoundary>
+            <OnboardingWizard>
+              <AppShell>
+                {children}
+              </AppShell>
+            </OnboardingWizard>
+          </ErrorBoundary>
         </Providers>
       </body>
     </html>

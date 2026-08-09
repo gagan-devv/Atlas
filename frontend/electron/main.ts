@@ -5,9 +5,13 @@ import {
   ipcMain,
   nativeTheme,
   shell,
+  session,
+  Tray,
+  Menu,
 } from "electron";
 import * as path from "path";
 import { MCPServerManager } from "./services/mcp-manager";
+import { CronEngine } from "./services/background-cron";
 import {
   checkOllamaHealth,
   getHealthStatus,
@@ -22,6 +26,7 @@ import {
   listConversations,
   getConversationHistory,
 } from "./services/local-store";
+import { parseFile } from "./services/file-parser";
 import {
   initAuthTables,
   register as authRegister,
@@ -38,18 +43,29 @@ import {
   ProviderName,
   ProviderCredentials,
 } from "./services/token-store";
+import { startGoogleOAuth, handleOAuthCallback, hasPendingOAuth, setOAuthRedirectPort } from "./services/google-oauth";
+import * as http from "http";
 
 const isDev = !app.isPackaged;
 const NEXT_URL = "http://localhost:3000";
 const PROD_INDEX = path.join(__dirname, "../out/index.html");
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+
+app.on("before-quit", () => {
+  isQuitting = true;
+});
 
 // ── MCP Server Manager ─────────────────────────────────────────────────────────
 let mcpManager: MCPServerManager | null = null;
 
 // ── Orchestrator (LangGraph-style local state machine) ─────────────────────────
 let orchestrator: Orchestrator | null = null;
+
+// ── Background Cron Trigger ────────────────────────────────────────────────────
+let cronEngine: CronEngine | null = null;
 
 // ── Window factory ─────────────────────────────────────────────────────────────
 function createWindow(): BrowserWindow {
@@ -84,12 +100,58 @@ function createWindow(): BrowserWindow {
     return { action: "deny" };
   });
 
+  win.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      win.hide();
+      return false;
+    }
+    return true;
+  });
+
   return win;
 }
 
 // ── App lifecycle ──────────────────────────────────────────────────────────────
 app.whenReady().then(async () => {
+  // Automatically grant permissions for media/microphone
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    const allowedPermissions = ['media', 'mediaKeySystem', 'display-capture'];
+    if (allowedPermissions.includes(permission)) {
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
+
   mainWindow = createWindow();
+
+  const iconPath = path.join(__dirname, "../public/icon.png");
+  tray = new Tray(iconPath);
+  tray.setToolTip("Atlas");
+  
+  const contextMenu = Menu.buildFromTemplate([
+    {
+      label: "Show Atlas",
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.focus();
+      },
+    },
+    { type: "separator" },
+    {
+      label: "Quit",
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(contextMenu);
+  tray.on('click', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
 
   // ── Ollama health check on startup ──────────────────────────────────
   const ollamaRunning = await checkOllamaHealth();
@@ -100,9 +162,13 @@ app.whenReady().then(async () => {
   }
 
   // ── Initialize MCP Server Manager ───────────────────────────────────
-  // Don't auto-start servers — user configures which ones to enable via settings.
   mcpManager = new MCPServerManager();
-  console.log("[Atlas] MCP Server Manager initialized (servers will start on user request)");
+  // Pre-warm configured servers in the background
+  mcpManager.startAll().catch(console.error);
+
+  // ── Background Cron Trigger ─────────────────────────────────────────
+  cronEngine = new CronEngine(mcpManager);
+  cronEngine.start();
 
   // ── Initialize Local Store (SQLite) ─────────────────────────────────
   await initDB();
@@ -116,24 +182,99 @@ app.whenReady().then(async () => {
   orchestrator = new Orchestrator(mcpManager);
   console.log("[Atlas] Orchestrator (local LangGraph engine) initialized");
 
-  // ── Global shortcut: Cmd+Space → Toggle command bar ─────────────────
-  // Sent to the renderer via IPC so the React store handles it.
-  const registered = globalShortcut.register("CommandOrControl+Space", () => {
-    if (!mainWindow) return;
+  // ── OAuth Callback Server ───────────────────────────────────────────
+  // Listens on localhost for OAuth redirects from the system browser.
+  // Tries ports 19876, 19877, 19878 in sequence if port is already in use.
+  const oauthServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url || "/", "http://localhost");
+    
+    if (url.pathname === "/oauth-callback" || url.pathname === "/oauth/callback") {
+      const accessToken = url.searchParams.get("access_token");
+      const refreshToken = url.searchParams.get("refresh_token");
+      const code = url.searchParams.get("code");
+      const state = url.searchParams.get("state");
+      const error = url.searchParams.get("error");
 
-    if (mainWindow.isVisible() && mainWindow.isFocused()) {
-      // Window is focused — toggle command bar inside the app
-      mainWindow.webContents.send("toggle-command-bar");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+
+      // ── Connector OAuth callback (has authorization code + state=connector_oauth) ──
+      if (code && state === "connector_oauth" && hasPendingOAuth()) {
+        try {
+          await handleOAuthCallback(code);
+          res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Connected successfully</h2><p style="color:#aaa">You can close this tab and return to Atlas.</p></div></body></html>`);
+          if (mainWindow) {
+            mainWindow.webContents.send("connector-oauth-success", { provider: "google_workspace" });
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        } catch (err: any) {
+          const errorMsg = err?.message || "OAuth failed";
+          res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Connection failed</h2><p style="color:#aaa">${errorMsg}</p><p style="color:#666;font-size:12px;margin-top:16px">Close this tab and try again in Atlas.</p></div></body></html>`);
+          if (mainWindow) {
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        }
+        return;
+      }
+
+      // ── Login OAuth callback (has access_token + refresh_token from backend) ──
+      if (accessToken && refreshToken) {
+        res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Signed in successfully</h2><p style="color:#aaa">You can close this tab and return to Atlas.</p></div></body></html>`);
+        if (mainWindow) {
+          mainWindow.webContents.send("oauth-callback", { access_token: accessToken, refresh_token: refreshToken });
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      } else {
+        // Error case
+        const errorMsg = error || "Unknown error";
+        console.error("[Atlas OAuth] Failed:", errorMsg);
+        res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Sign in failed</h2><p style="color:#aaa">${errorMsg}</p><p style="color:#666;font-size:12px;margin-top:16px">Close this tab and try again in Atlas.</p></div></body></html>`);
+        if (mainWindow) {
+          mainWindow.webContents.send("oauth-callback", { error: errorMsg });
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      }
     } else {
-      // Window not visible — bring it to front
-      mainWindow.show();
-      mainWindow.focus();
-      mainWindow.webContents.send("toggle-command-bar");
+      res.writeHead(404);
+      res.end();
     }
   });
 
+  // Try ports 19876, 19877, 19878 with fallback
+  const OAUTH_PORTS = [19876, 19877, 19878];
+  function tryListenOAuth(portIndex: number): void {
+    if (portIndex >= OAUTH_PORTS.length) {
+      console.warn("[Atlas] OAuth callback server failed to bind on any port (19876-19878)");
+      return;
+    }
+    const port = OAUTH_PORTS[portIndex];
+    oauthServer.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EADDRINUSE") {
+        console.warn(`[Atlas] OAuth port ${port} in use, trying next...`);
+        tryListenOAuth(portIndex + 1);
+      } else {
+        console.warn("[Atlas] OAuth callback server failed to start:", err.message);
+      }
+    });
+    oauthServer.listen(port, "127.0.0.1", () => {
+      setOAuthRedirectPort(port);
+      console.log(`[Atlas] OAuth callback server listening on http://localhost:${port}`);
+    });
+  }
+  tryListenOAuth(0);
+
+  // ── Global shortcut: Alt+Space → Show and focus app ─────────────────
+  const registered = globalShortcut.register("Alt+Space", () => {
+    if (!mainWindow) return;
+    mainWindow.show();
+    mainWindow.focus();
+  });
+
   if (!registered) {
-    console.warn("Could not register global shortcut Cmd+Space — may be taken by another app.");
+    console.warn("Could not register global shortcut Alt+Space — may be taken by another app.");
   }
 
   app.on("activate", () => {
@@ -145,9 +286,9 @@ app.whenReady().then(async () => {
   });
 });
 
-// macOS: keep app running when all windows are closed
+// keep app running when all windows are closed
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  // Prevent default quit, we have a tray icon
 });
 
 app.on("will-quit", () => {
@@ -185,6 +326,11 @@ ipcMain.handle("select-directory", async () => {
     title: "Select directories for Atlas to watch",
   });
   return result.filePaths;
+});
+
+// Parse local file (extract text or base64 image)
+ipcMain.handle("parse-file", async (_event, filePath: string) => {
+  return parseFile(filePath);
 });
 
 // ── Ollama AI IPC Handlers ────────────────────────────────────────────────────
@@ -324,6 +470,23 @@ ipcMain.handle(
   }
 );
 
+/**
+ * workflow-abort: Signal from renderer that the user wants to stop the current workflow.
+ * NOTE: Full backend abort would require orchestrator.ts changes (access to its internal
+ * AbortController). This handler acknowledges the abort intent; the renderer is responsible
+ * for unsubscribing its own IPC listeners to ignore further events from a still-running workflow.
+ */
+ipcMain.handle("workflow-abort", async (_event, payload?: { conversationId: string }) => {
+  if (orchestrator) {
+    if (payload?.conversationId) {
+      orchestrator.abortWorkflow(payload.conversationId);
+    } else {
+      orchestrator.abortAll();
+    }
+  }
+  return { aborted: true };
+});
+
 // ── Conversation IPC Handlers ─────────────────────────────────────────────────
 
 ipcMain.handle("conversations-list", async () => {
@@ -396,4 +559,15 @@ ipcMain.handle("token-remove", async (_event, provider: ProviderName) => {
 
 ipcMain.handle("token-list-configured", async () => {
   return listConfigured();
+});
+
+// ── Google OAuth IPC Handler ──────────────────────────────────────────────────
+
+ipcMain.handle('google-oauth-start', async (_event, { clientId, clientSecret }: { clientId: string; clientSecret: string }) => {
+  try {
+    const tokens = await startGoogleOAuth(clientId, clientSecret);
+    return { success: true, tokens };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
 });

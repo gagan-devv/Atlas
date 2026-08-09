@@ -28,6 +28,10 @@ contextBridge.exposeInMainWorld("atlasElectron", {
   selectDirectory: (): Promise<string[]> =>
     ipcRenderer.invoke("select-directory"),
 
+  /** Parse a local file to extract text or get base64 image */
+  parseFile: (filePath: string): Promise<{ type: 'text' | 'image', content: string, mimeType?: string, filename: string }> =>
+    ipcRenderer.invoke("parse-file", filePath),
+
   /**
    * Subscribe to the global Cmd+Space command bar toggle event.
    * Returns an unsubscribe function.
@@ -36,6 +40,13 @@ contextBridge.exposeInMainWorld("atlasElectron", {
     const handler = () => callback();
     ipcRenderer.on("toggle-command-bar", handler);
     return () => ipcRenderer.removeListener("toggle-command-bar", handler);
+  },
+
+  /** Listen for OAuth callback from system browser */
+  onOAuthCallback: (callback: (data: { access_token: string; refresh_token: string }) => void): (() => void) => {
+    const handler = (_event: any, data: any) => callback(data);
+    ipcRenderer.on("oauth-callback", handler);
+    return () => ipcRenderer.removeListener("oauth-callback", handler);
   },
 
   // ── Ollama AI APIs ──────────────────────────────────────────────────────────
@@ -119,6 +130,15 @@ contextBridge.exposeInMainWorld("atlasElectron", {
     ipcRenderer.invoke("workflow-reject", { executionId }),
 
   /**
+   * Abort the current workflow.
+   * NOTE: This signals abort intent but does not cancel the backend Ollama stream
+   * (that would require orchestrator.ts changes). The renderer should unsubscribe
+   * its IPC listeners immediately after calling this.
+   */
+  abortWorkflow: (): Promise<void> =>
+    ipcRenderer.invoke("workflow-abort"),
+
+  /**
    * Subscribe to streaming tokens during response generation.
    * Returns an unsubscribe function.
    */
@@ -149,6 +169,17 @@ contextBridge.exposeInMainWorld("atlasElectron", {
       callback(data);
     ipcRenderer.on("workflow-tool-executing", handler);
     return () => ipcRenderer.removeListener("workflow-tool-executing", handler);
+  },
+
+  /**
+   * Subscribe to draft-ready events for action drafts.
+   * Returns an unsubscribe function.
+   */
+  onWorkflowDraftReady: (callback: (data: any) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, data: any) =>
+      callback(data);
+    ipcRenderer.on("workflow-draft-ready", handler);
+    return () => ipcRenderer.removeListener("workflow-draft-ready", handler);
   },
 
   /**
@@ -232,6 +263,12 @@ contextBridge.exposeInMainWorld("atlasElectron", {
     listConfigured: (): Promise<string[]> =>
       ipcRenderer.invoke("token-list-configured"),
   },
+
+  // ── Google OAuth API ────────────────────────────────────────────────────────
+
+  /** Start Google OAuth flow in a popup window */
+  startGoogleOAuth: (clientId: string, clientSecret: string): Promise<{ success: boolean; tokens?: any; error?: string }> =>
+    ipcRenderer.invoke('google-oauth-start', { clientId, clientSecret }),
 });
 
 // TypeScript global declaration (used in renderer)
@@ -241,6 +278,7 @@ export type AtlasElectronAPI = {
   openExternal: (url: string) => Promise<void>;
   setTheme: (theme: "dark" | "light") => Promise<void>;
   selectDirectory: () => Promise<string[]>;
+  parseFile: (filePath: string) => Promise<{ type: 'text' | 'image', content: string, mimeType?: string, filename: string }>;
   onToggleCommandBar: (callback: () => void) => () => void;
   checkOllamaHealth: () => Promise<{ available: boolean; models?: string[] }>;
   sendChatMessage: (
@@ -260,9 +298,11 @@ export type AtlasElectronAPI = {
   executeWorkflow: (prompt: string, conversationId?: string) => Promise<void>;
   approveAction: (executionId: string) => Promise<void>;
   rejectAction: (executionId: string) => Promise<void>;
+  abortWorkflow: () => Promise<void>;
   onWorkflowStream: (callback: (token: string) => void) => () => void;
   onWorkflowApprovalNeeded: (callback: (data: any) => void) => () => void;
   onWorkflowToolExecuting: (callback: (data: any) => void) => () => void;
+  onWorkflowDraftReady: (callback: (data: any) => void) => () => void;
   onWorkflowComplete: (callback: (data: any) => void) => () => void;
   // Conversation APIs
   listConversations: () => Promise<any[]>;
@@ -310,6 +350,8 @@ export type AtlasElectronAPI = {
     remove: (provider: string) => Promise<void>;
     listConfigured: () => Promise<string[]>;
   };
+  // Google OAuth API
+  startGoogleOAuth: (clientId: string, clientSecret: string) => Promise<{ success: boolean; tokens?: any; error?: string }>;
 };
 
 declare global {
