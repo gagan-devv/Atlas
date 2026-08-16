@@ -185,8 +185,7 @@ export class MCPServerManager {
       let proc: ChildProcess;
       try {
         proc = spawn(server.config.command, args, {
-          // Strict zero-trust environment for MCP subprocesses
-          env: { PATH: process.env.PATH, NODE_ENV: process.env.NODE_ENV || 'production', ...env },
+          env: { ...process.env, ...env },
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
           shell: false,
