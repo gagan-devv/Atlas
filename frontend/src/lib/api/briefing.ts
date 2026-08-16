@@ -352,7 +352,7 @@ Rules:
     });
 
     // Parse the JSON response from Ollama
-    const items = await parseOllamaResponse(response);
+    const items = parseOllamaResponse(response);
     if (items.length > 0) return items;
 
     // If parsing failed, fall back to non-AI items
@@ -368,9 +368,7 @@ Rules:
  * Parse Ollama's response which should be a JSON array of briefing items.
  * Handles common LLM quirks like markdown code fences or extra text.
  */
-import { JsonWorkerPool } from '../utils/json-worker-pool';
-
-async function parseOllamaResponse(response: string): Promise<BriefingItemData[]> {
+function parseOllamaResponse(response: string): BriefingItemData[] {
   let cleaned = response.trim();
   
   // Try to parse as JSONL first
@@ -397,7 +395,7 @@ async function parseOllamaResponse(response: string): Promise<BriefingItemData[]
   if (!arrayMatch) return [];
 
   try {
-    const parsed = await JsonWorkerPool.parse(cleaned, 'parseArray');
+    const parsed = JSON.parse(arrayMatch[0]);
     if (!Array.isArray(parsed)) return [];
 
     return parsed
