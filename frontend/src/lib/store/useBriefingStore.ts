@@ -1,16 +1,6 @@
 import { create } from "zustand";
+import { persist } from "zustand/middleware";
 import type { BriefingItemData } from "@/components/composite/BriefingCard";
-
-const DISMISSED_STORAGE_KEY = "atlas-dismissed-items";
-
-function loadDismissedIds(): string[] {
-  if (typeof window === "undefined") return [];
-  try {
-    return JSON.parse(localStorage.getItem(DISMISSED_STORAGE_KEY) || "[]");
-  } catch {
-    return [];
-  }
-}
 
 interface BriefingState {
   // ── Data ─────────────────────────────────────────────────────────
@@ -42,27 +32,32 @@ interface BriefingState {
   isDismissed: (id: string) => boolean;
   clearDismissed: () => void;
   resetBriefing: () => void;
+  restoreItem: (item: BriefingItemData) => void;
 }
 
-export const useBriefingStore = create<BriefingState>()((set, get) => ({
-  // ── Initial State ──────────────────────────────────────────────────
-  items: [],
-  focusScore: 0,
-  focusScoreLabel: "",
-  totalUnread: 0,
-  generatedAt: null,
-  dismissedIds: loadDismissedIds(),
-  loading: false,
-  error: null,
-  isSummarizing: false,
+import { createSelectors } from "./createSelectors";
+
+export const useBriefingStoreBase = create<BriefingState>()(
+  persist(
+    (set, get) => ({
+      // ── Initial State ──────────────────────────────────────────────────
+      items: [],
+      focusScore: 0,
+      focusScoreLabel: "",
+      totalUnread: 0,
+      generatedAt: null,
+      dismissedIds: [],
+      loading: false,
+      error: null,
+      isSummarizing: false,
 
   // ── Actions ─────────────────────────────────────────────────────────
-  setLoading: (loading) => set({ loading }),
-  setError: (error) => set({ error, loading: false }),
+  setLoading: (loading) => set(loading ? { loading, error: null } : { loading }),
+  setError: (error) => set({ error, loading: false, isSummarizing: false }),
 
   setBriefing: (data) =>
     set((state) => ({
-      items: data.items.filter((item) => !state.dismissedIds.includes(item.id)),
+      items: (data.items || []).filter((item) => !state.dismissedIds.includes(item.id)),
       focusScore: data.focus_score,
       focusScoreLabel: data.focus_score_label,
       totalUnread: data.total_unread,
@@ -80,8 +75,8 @@ export const useBriefingStore = create<BriefingState>()((set, get) => ({
 
   dismissItem: (id) =>
     set((state) => {
+      if (state.dismissedIds.includes(id)) return state;
       const updated = [...state.dismissedIds, id];
-      localStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(updated));
       return {
         dismissedIds: updated,
         items: state.items.filter((item) => item.id !== id),
@@ -92,7 +87,6 @@ export const useBriefingStore = create<BriefingState>()((set, get) => ({
   isDismissed: (id) => get().dismissedIds.includes(id),
 
   clearDismissed: () => {
-    localStorage.setItem(DISMISSED_STORAGE_KEY, "[]");
     set({ dismissedIds: [] });
   },
 
@@ -106,4 +100,30 @@ export const useBriefingStore = create<BriefingState>()((set, get) => ({
       error: null,
       isSummarizing: false,
     }),
-}));
+
+  restoreItem: (item) =>
+    set((state) => ({
+      items: [item, ...state.items],
+      totalUnread: state.totalUnread + 1,
+      dismissedIds: state.dismissedIds.filter((id) => id !== item.id),
+    })),
+  }),
+    {
+      name: "atlas-briefing-store",
+      version: 1,
+      migrate: (persistedState: any, version: number) => {
+        if (version === 0) {
+          // v0 → v1: ensure dismissedIds is always an array
+          return {
+            ...persistedState,
+            dismissedIds: persistedState.dismissedIds ?? [],
+          };
+        }
+        return persistedState as Pick<BriefingState, "dismissedIds">;
+      },
+      partialize: (state) => ({ dismissedIds: state.dismissedIds }),
+    }
+  )
+);
+
+export const useBriefingStore = createSelectors(useBriefingStoreBase);

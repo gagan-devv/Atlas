@@ -8,6 +8,7 @@ import {
   session,
   Tray,
   Menu,
+  dialog,
 } from "electron";
 import * as path from "path";
 import { MCPServerManager } from "./services/mcp-manager";
@@ -18,6 +19,10 @@ import {
   getAvailableModels,
   streamChat,
   generateEmbedding,
+  verifyInference,
+  isOllamaInstalled,
+  startOllamaDaemon,
+  installOllama,
 } from "./services/ollama";
 import { Orchestrator } from "./services/orchestrator";
 import {
@@ -31,6 +36,7 @@ import {
   initAuthTables,
   register as authRegister,
   login as authLogin,
+  loginWithGoogle as authLoginGoogle,
   logout as authLogout,
   getCurrentUser as authGetCurrentUser,
   updateProfile as authUpdateProfile,
@@ -44,11 +50,13 @@ import {
   ProviderCredentials,
 } from "./services/token-store";
 import { startGoogleOAuth, handleOAuthCallback, hasPendingOAuth, setOAuthRedirectPort } from "./services/google-oauth";
+import { syncManager } from "./services/cloud-sync";
 import * as http from "http";
+import serve from "electron-serve";
 
 const isDev = !app.isPackaged;
 const NEXT_URL = "http://localhost:3000";
-const PROD_INDEX = path.join(__dirname, "../out/index.html");
+const loadProd = serve({ directory: path.join(__dirname, "../out") });
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -74,10 +82,11 @@ function createWindow(): BrowserWindow {
     height: 820,
     minWidth: 900,
     minHeight: 600,
-    titleBarStyle: "hiddenInset",     // macOS native title bar
-    vibrancy: "under-window",         // macOS vibrancy / blur effect
-    visualEffectState: "active",
-    backgroundColor: "#09090b",       // Match --bg-primary dark
+    // titleBarStyle: "hidden",          // macOS native title bar
+    frame: true,
+    alwaysOnTop: false,               // Do not force always on top for normal app feel
+    transparent: false,
+    backgroundColor: "#09090b",       // Dark mode match
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -91,7 +100,7 @@ function createWindow(): BrowserWindow {
     win.loadURL(NEXT_URL);
     win.webContents.openDevTools({ mode: "detach" });
   } else {
-    win.loadFile(PROD_INDEX);
+    loadProd(win);
   }
 
   // Open external links in the default OS browser
@@ -109,12 +118,21 @@ function createWindow(): BrowserWindow {
     return true;
   });
 
+  win.on('maximize', () => {
+    win.webContents.send('window-maximized');
+  });
+
+  win.on('unmaximize', () => {
+    win.webContents.send('window-unmaximized');
+  });
+
   return win;
 }
 
 // ── App lifecycle ──────────────────────────────────────────────────────────────
 app.whenReady().then(async () => {
-  // Automatically grant permissions for media/microphone
+  try {
+    // Automatically grant permissions for media/microphone
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const allowedPermissions = ['media', 'mediaKeySystem', 'display-capture'];
     if (allowedPermissions.includes(permission)) {
@@ -125,6 +143,16 @@ app.whenReady().then(async () => {
   });
 
   mainWindow = createWindow();
+  Menu.setApplicationMenu(null);
+
+  // OS Auto-start
+  app.setLoginItemSettings({
+    openAtLogin: false,
+    openAsHidden: true,
+  });
+
+  // Force dark mode to sync title bar
+  nativeTheme.themeSource = 'dark';
 
   const iconPath = path.join(__dirname, "../public/icon.png");
   tray = new Tray(iconPath);
@@ -201,7 +229,7 @@ app.whenReady().then(async () => {
       if (code && state === "connector_oauth" && hasPendingOAuth()) {
         try {
           await handleOAuthCallback(code);
-          res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Connected successfully</h2><p style="color:#aaa">You can close this tab and return to Atlas.</p></div></body></html>`);
+          res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Connected successfully</h2><p style="color:#aaa">You can safely close this tab or it will close automatically.</p></div><script>setTimeout(()=>window.close(), 2000);</script></body></html>`);
           if (mainWindow) {
             mainWindow.webContents.send("connector-oauth-success", { provider: "google_workspace" });
             mainWindow.show();
@@ -209,7 +237,8 @@ app.whenReady().then(async () => {
           }
         } catch (err: any) {
           const errorMsg = err?.message || "OAuth failed";
-          res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Connection failed</h2><p style="color:#aaa">${errorMsg}</p><p style="color:#666;font-size:12px;margin-top:16px">Close this tab and try again in Atlas.</p></div></body></html>`);
+          const safeErrorMsg = String(errorMsg).replace(/[&<>'"]/g, tag => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'}[tag] || tag));
+          res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Connection failed</h2><p style="color:#aaa">${safeErrorMsg}</p><p style="color:#666;font-size:12px;margin-top:16px">Close this tab and try again in Atlas.</p></div></body></html>`);
           if (mainWindow) {
             mainWindow.show();
             mainWindow.focus();
@@ -220,17 +249,22 @@ app.whenReady().then(async () => {
 
       // ── Login OAuth callback (has access_token + refresh_token from backend) ──
       if (accessToken && refreshToken) {
-        res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Signed in successfully</h2><p style="color:#aaa">You can close this tab and return to Atlas.</p></div></body></html>`);
+        res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Signed in successfully</h2><p style="color:#aaa">You can safely close this tab or it will close automatically.</p></div><script>setTimeout(()=>window.close(), 2000);</script></body></html>`);
         if (mainWindow) {
           mainWindow.webContents.send("oauth-callback", { access_token: accessToken, refresh_token: refreshToken });
           mainWindow.show();
           mainWindow.focus();
         }
+      } else if (!accessToken && !code && !error) {
+        // Supabase OAuth returns tokens in the URL hash (#) which isn't sent to the server.
+        // Serve a script to extract the hash and reload as a query string.
+        res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Completing sign in...</h2></div><script>if(window.location.hash&&window.location.hash.length>1){const u=new URL(window.location.href);u.hash='';const p=new URLSearchParams(window.location.hash.substring(1));p.forEach((v,k)=>u.searchParams.append(k,v));window.location.replace(u.toString())}else{const u=new URL(window.location.href);u.searchParams.set('error','No tokens found');window.location.replace(u.toString())}</script></body></html>`);
       } else {
         // Error case
-        const errorMsg = error || "Unknown error";
+        const errorMsg = error || "Missing authentication tokens";
+        const safeErrorMsg = String(errorMsg).replace(/[&<>'"]/g, tag => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'}[tag] || tag));
         console.error("[Atlas OAuth] Failed:", errorMsg);
-        res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Sign in failed</h2><p style="color:#aaa">${errorMsg}</p><p style="color:#666;font-size:12px;margin-top:16px">Close this tab and try again in Atlas.</p></div></body></html>`);
+        res.end(`<html><head><meta charset="utf-8"></head><body style="background:#09090b;color:white;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Sign in failed</h2><p style="color:#aaa">${safeErrorMsg}</p><p style="color:#666;font-size:12px;margin-top:16px">Close this tab and try again in Atlas.</p></div></body></html>`);
         if (mainWindow) {
           mainWindow.webContents.send("oauth-callback", { error: errorMsg });
           mainWindow.show();
@@ -245,6 +279,8 @@ app.whenReady().then(async () => {
 
   // Try ports 19876, 19877, 19878 with fallback
   const OAUTH_PORTS = [19876, 19877, 19878];
+  let activeOAuthPort = OAUTH_PORTS[0];
+
   function tryListenOAuth(portIndex: number): void {
     if (portIndex >= OAUTH_PORTS.length) {
       console.warn("[Atlas] OAuth callback server failed to bind on any port (19876-19878)");
@@ -260,11 +296,16 @@ app.whenReady().then(async () => {
       }
     });
     oauthServer.listen(port, "127.0.0.1", () => {
+      activeOAuthPort = port;
       setOAuthRedirectPort(port);
       console.log(`[Atlas] OAuth callback server listening on http://localhost:${port}`);
     });
   }
   tryListenOAuth(0);
+
+  ipcMain.handle("get-oauth-port", () => {
+    return activeOAuthPort;
+  });
 
   // ── Global shortcut: Alt+Space → Show and focus app ─────────────────
   const registered = globalShortcut.register("Alt+Space", () => {
@@ -284,6 +325,9 @@ app.whenReady().then(async () => {
       mainWindow?.show();
     }
   });
+  } catch (err) {
+    console.error("[Atlas] FATAL: App initialization failed:", err);
+  }
 });
 
 // keep app running when all windows are closed
@@ -296,6 +340,13 @@ app.on("will-quit", () => {
 
   // Close local SQLite database
   closeDB();
+
+  if (cronEngine) cronEngine.stop();
+
+  // Destroy orchestrator (clears approval TTL interval and rejects pending approvals)
+  if (orchestrator) {
+    orchestrator.destroy();
+  }
 
   // Gracefully stop all MCP server subprocesses
   if (mcpManager) {
@@ -310,17 +361,49 @@ ipcMain.handle("get-platform", () => process.platform);
 
 ipcMain.handle("get-app-version", () => app.getVersion());
 
-ipcMain.handle("open-external", (_event, url: string) => {
-  shell.openExternal(url);
+ipcMain.handle("open-external", async (_event, url: unknown) => {
+  if (typeof url !== 'string' || url.length > 10000) {
+    throw new Error('[Atlas] open-external: invalid input — expected string URL');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('[Atlas] open-external: malformed URL');
+  }
+  // Strict allowlist — only web protocols permitted. Prevents file://, javascript:, ftp:, etc.
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`[Atlas] open-external: disallowed protocol '${parsed.protocol}'`);
+  }
+  await shell.openExternal(url);
 });
 
 ipcMain.handle("set-theme", (_event, theme: "dark" | "light") => {
+  if (typeof theme !== 'string' || (theme !== 'dark' && theme !== 'light')) {
+    return { error: 'Invalid input: expected "dark" or "light"' };
+  }
   nativeTheme.themeSource = theme;
+});
+
+ipcMain.handle("window-minimize", () => {
+  if (mainWindow) mainWindow.minimize();
+});
+
+ipcMain.handle("window-maximize", () => {
+  if (!mainWindow) return;
+  if (mainWindow.isMaximized()) {
+    mainWindow.unmaximize();
+  } else {
+    mainWindow.maximize();
+  }
+});
+
+ipcMain.handle("window-close", () => {
+  if (mainWindow) mainWindow.close();
 });
 
 // Local file system access (for LocalFSConnector path selection)
 ipcMain.handle("select-directory", async () => {
-  const { dialog } = await import("electron");
   const result = await dialog.showOpenDialog({
     properties: ["openDirectory", "multiSelections"],
     title: "Select directories for Atlas to watch",
@@ -329,8 +412,18 @@ ipcMain.handle("select-directory", async () => {
 });
 
 // Parse local file (extract text or base64 image)
-ipcMain.handle("parse-file", async (_event, filePath: string) => {
-  return parseFile(filePath);
+ipcMain.handle("parse-file", async (_event, filePath: unknown) => {
+  if (typeof filePath !== 'string' || filePath.length > 10000) {
+    throw new Error('[Atlas] parse-file: invalid input — expected file path string');
+  }
+  // Resolve and normalize to prevent path traversal (../../etc/passwd, etc.)
+  const resolved = path.resolve(filePath);
+  const homeDir = require('os').homedir();
+  // Only allow files within the user's home directory
+  if (!resolved.startsWith(homeDir + path.sep) && resolved !== homeDir) {
+    throw new Error(`[Atlas] parse-file: path '${resolved}' is outside the allowed directory`);
+  }
+  return parseFile(resolved);
 });
 
 // ── Ollama AI IPC Handlers ────────────────────────────────────────────────────
@@ -339,13 +432,36 @@ ipcMain.handle("ollama-health", async () => {
   return getHealthStatus();
 });
 
+ipcMain.handle("ollama-verify-inference", async () => {
+  return verifyInference();
+});
+
+ipcMain.handle("ollama-is-installed", async () => {
+  return isOllamaInstalled();
+});
+
+ipcMain.handle("ollama-start", async () => {
+  return startOllamaDaemon();
+});
+
+ipcMain.handle("ollama-install", async () => {
+  return installOllama();
+});
+
 ipcMain.handle("ollama-models", async () => {
   return getAvailableModels();
 });
 
 ipcMain.handle(
   "chat-send",
-  async (_event, { messages, model }: { messages: Array<{ role: string; content: string }>; model?: string }) => {
+  async (_event, arg: { messages: Array<{ role: string; content: string }>; model?: string }) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with messages array' };
+    }
+    const { messages, model } = arg;
+    if (!Array.isArray(messages)) {
+      return { error: 'Invalid input: messages must be an array' };
+    }
     if (!mainWindow) {
       throw new Error("No main window available");
     }
@@ -357,7 +473,7 @@ ipcMain.handle(
       mainWindow.webContents.send("chat-stream-end");
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : "Unknown streaming error";
-      mainWindow.webContents.send("chat-stream-end", { error: errorMessage });
+      try { mainWindow?.webContents.send("chat-stream-end", { error: errorMessage }); } catch {}
       throw error;
     }
   }
@@ -365,7 +481,14 @@ ipcMain.handle(
 
 ipcMain.handle(
   "embed-text",
-  async (_event, { text, model }: { text: string; model?: string }) => {
+  async (_event, arg: { text: string; model?: string }) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with text field' };
+    }
+    const { text, model } = arg;
+    if (typeof text !== 'string' || text.length > 10000) {
+      return { error: 'Invalid input: text must be a string under 10000 chars' };
+    }
     return generateEmbedding(text, model);
   }
 );
@@ -381,6 +504,9 @@ ipcMain.handle("mcp-status", () => {
 });
 
 ipcMain.handle("mcp-start", async (_event, serverName: string) => {
+  if (typeof serverName !== 'string' || serverName.length > 10000) {
+    return { error: 'Invalid input: expected server name string' };
+  }
   if (!mcpManager) {
     throw new Error("MCP Manager not initialized");
   }
@@ -388,6 +514,9 @@ ipcMain.handle("mcp-start", async (_event, serverName: string) => {
 });
 
 ipcMain.handle("mcp-stop", async (_event, serverName: string) => {
+  if (typeof serverName !== 'string' || serverName.length > 10000) {
+    return { error: 'Invalid input: expected server name string' };
+  }
   if (!mcpManager) {
     throw new Error("MCP Manager not initialized");
   }
@@ -398,8 +527,15 @@ ipcMain.handle(
   "mcp-call-tool",
   async (
     _event,
-    { server, tool, params }: { server: string; tool: string; params: Record<string, unknown> }
+    arg: { server: string; tool: string; params: Record<string, unknown> }
   ) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with server, tool, params' };
+    }
+    const { server, tool, params } = arg;
+    if (typeof server !== 'string' || typeof tool !== 'string') {
+      return { error: 'Invalid input: server and tool must be strings' };
+    }
     if (!mcpManager) {
       throw new Error("MCP Manager not initialized");
     }
@@ -408,6 +544,9 @@ ipcMain.handle(
 );
 
 ipcMain.handle("mcp-list-tools", async (_event, serverName: string) => {
+  if (typeof serverName !== 'string' || serverName.length > 10000) {
+    return { error: 'Invalid input: expected server name string' };
+  }
   if (!mcpManager) {
     throw new Error("MCP Manager not initialized");
   }
@@ -420,8 +559,15 @@ ipcMain.handle(
   "workflow-execute",
   async (
     _event,
-    { prompt, conversationId }: { prompt: string; conversationId?: string }
+    arg: { prompt: string; conversationId?: string }
   ) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with prompt' };
+    }
+    const { prompt, conversationId } = arg;
+    if (typeof prompt !== 'string' || prompt.length > 10000) {
+      return { error: 'Invalid input: prompt must be a string under 10000 chars' };
+    }
     if (!orchestrator) {
       throw new Error("Orchestrator not initialized");
     }
@@ -444,7 +590,14 @@ ipcMain.handle(
 
 ipcMain.handle(
   "workflow-approve",
-  async (_event, { executionId }: { executionId: string }) => {
+  async (_event, arg: { executionId: string }) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with executionId' };
+    }
+    const { executionId } = arg;
+    if (typeof executionId !== 'string' || executionId.length > 10000) {
+      return { error: 'Invalid input: executionId must be a string' };
+    }
     if (!orchestrator) {
       throw new Error("Orchestrator not initialized");
     }
@@ -458,7 +611,14 @@ ipcMain.handle(
 
 ipcMain.handle(
   "workflow-reject",
-  async (_event, { executionId }: { executionId: string }) => {
+  async (_event, arg: { executionId: string }) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with executionId' };
+    }
+    const { executionId } = arg;
+    if (typeof executionId !== 'string' || executionId.length > 10000) {
+      return { error: 'Invalid input: executionId must be a string' };
+    }
     if (!orchestrator) {
       throw new Error("Orchestrator not initialized");
     }
@@ -495,7 +655,14 @@ ipcMain.handle("conversations-list", async () => {
 
 ipcMain.handle(
   "conversation-history",
-  async (_event, { id, limit }: { id: string; limit?: number }) => {
+  async (_event, arg: { id: string; limit?: number }) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with id' };
+    }
+    const { id, limit } = arg;
+    if (typeof id !== 'string' || id.length > 10000) {
+      return { error: 'Invalid input: id must be a string' };
+    }
     return getConversationHistory(id, limit);
   }
 );
@@ -506,25 +673,64 @@ ipcMain.handle(
   "auth-register",
   async (
     _event,
-    { email, password, fullName }: { email: string; password: string; fullName: string }
+    arg: { email: string; password: string; fullName: string }
   ) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with email, password, fullName' };
+    }
+    const { email, password, fullName } = arg;
+    if (typeof email !== 'string' || typeof password !== 'string' || typeof fullName !== 'string') {
+      return { error: 'Invalid input: email, password, and fullName must be strings' };
+    }
+    if (email.length > 10000 || password.length > 10000 || fullName.length > 10000) {
+      return { error: 'Invalid input: field values too long' };
+    }
     return authRegister(email, password, fullName);
   }
 );
 
 ipcMain.handle(
   "auth-login",
-  async (_event, { email, password }: { email: string; password: string }) => {
-    return authLogin(email, password);
+  async (_event, arg: { email: string; password: string }) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with email and password' };
+    }
+    const { email, password } = arg;
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      return { error: 'Invalid input: email and password must be strings' };
+    }
+    if (email.length > 10000 || password.length > 10000) {
+      return { error: 'Invalid input: field values too long' };
+    }
+    const user = authLogin(email, password);
+    if (user && mcpManager) {
+      mcpManager.startAll().catch(console.error);
+    }
+    return user;
   }
 );
 
-ipcMain.handle("auth-logout", async () => {
+ipcMain.handle("auth-login-google", (_event, arg: { email: string; fullName: string; sub: string }) => {
+  if (!arg || typeof arg !== 'object') {
+    return { error: 'Invalid input: expected object with email, fullName, sub' };
+  }
+  const { email, fullName, sub } = arg;
+  if (typeof email !== 'string' || typeof fullName !== 'string' || typeof sub !== 'string') {
+    return { error: 'Invalid input: email, fullName, and sub must be strings' };
+  }
+  return authLoginGoogle(email, fullName, sub);
+});
+
+ipcMain.handle("auth-logout", () => {
   authLogout();
 });
 
 ipcMain.handle("auth-current-user", async () => {
-  return authGetCurrentUser();
+  const user = authGetCurrentUser();
+  if (user && mcpManager) {
+    mcpManager.startAll().catch(console.error);
+  }
+  return user;
 });
 
 ipcMain.handle(
@@ -533,6 +739,9 @@ ipcMain.handle(
     _event,
     data: { email?: string; full_name?: string; password?: string }
   ) => {
+    if (!data || typeof data !== 'object') {
+      return { error: 'Invalid input: expected object' };
+    }
     return authUpdateProfile(data);
   }
 );
@@ -540,6 +749,9 @@ ipcMain.handle(
 // ── Token Store IPC Handlers ──────────────────────────────────────────────────
 
 ipcMain.handle("token-get", async (_event, provider: ProviderName) => {
+  if (typeof provider !== 'string' || provider.length > 10000) {
+    return { error: 'Invalid input: expected provider name string' };
+  }
   return getToken(provider);
 });
 
@@ -547,13 +759,26 @@ ipcMain.handle(
   "token-set",
   async (
     _event,
-    { provider, credentials }: { provider: ProviderName; credentials: ProviderCredentials }
+    arg: { provider: ProviderName; credentials: ProviderCredentials }
   ) => {
+    if (!arg || typeof arg !== 'object') {
+      return { error: 'Invalid input: expected object with provider and credentials' };
+    }
+    const { provider, credentials } = arg;
+    if (typeof provider !== 'string') {
+      return { error: 'Invalid input: provider must be a string' };
+    }
+    if (!credentials || typeof credentials !== 'object') {
+      return { error: 'Invalid input: credentials must be an object' };
+    }
     setToken(provider, credentials);
   }
 );
 
 ipcMain.handle("token-remove", async (_event, provider: ProviderName) => {
+  if (typeof provider !== 'string' || provider.length > 10000) {
+    return { error: 'Invalid input: expected provider name string' };
+  }
   removeToken(provider);
 });
 
@@ -563,11 +788,38 @@ ipcMain.handle("token-list-configured", async () => {
 
 // ── Google OAuth IPC Handler ──────────────────────────────────────────────────
 
-ipcMain.handle('google-oauth-start', async (_event, { clientId, clientSecret }: { clientId: string; clientSecret: string }) => {
+ipcMain.handle('google-oauth-start', async (_event, arg: { clientId: string; clientSecret: string }) => {
+  if (!arg || typeof arg !== 'object') {
+    return { success: false, error: 'Invalid input: expected object with clientId and clientSecret' };
+  }
+  const { clientId, clientSecret } = arg;
+  if (typeof clientId !== 'string' || typeof clientSecret !== 'string') {
+    return { success: false, error: 'Invalid input: clientId and clientSecret must be strings' };
+  }
+  if (clientId.length > 10000 || clientSecret.length > 10000) {
+    return { success: false, error: 'Invalid input: field values too long' };
+  }
   try {
     const tokens = await startGoogleOAuth(clientId, clientSecret);
     return { success: true, tokens };
   } catch (err: any) {
     return { success: false, error: err.message };
   }
+});
+
+// ── Cloud Sync IPC Handlers ───────────────────────────────────────────────────
+
+ipcMain.handle("sync-get-state", async () => {
+  return await syncManager.getState();
+});
+
+ipcMain.handle("sync-set-online", (_event, online: boolean) => {
+  if (typeof online !== 'boolean') {
+    return { error: 'Invalid input: expected boolean' };
+  }
+  syncManager.handleOnlineStatus(online);
+});
+
+ipcMain.handle("sync-force", async () => {
+  return await syncManager.forceSync();
 });

@@ -9,6 +9,10 @@ interface AppState {
   setCommandBarOpen: (open: boolean) => void;
   toggleCommandBar: () => void;
 
+  // ── Window Layout ────────────────────────────────────────────────
+  isMaximized: boolean;
+  setIsMaximized: (maximized: boolean) => void;
+
   // ── Theme ────────────────────────────────────────────────────────
   theme: Theme;
   setTheme: (theme: Theme) => void;
@@ -18,28 +22,24 @@ interface AppState {
   syncProgress: string | null; // connector name currently syncing, or null
   setSyncProgress: (progress: string | null) => void;
 
-  // ── Auth ─────────────────────────────────────────────────────────
-  accessToken: string | null;
-  setAccessToken: (token: string | null) => void;
-
   // ── WebSocket ────────────────────────────────────────────────────
   wsConnected: boolean;
   setWsConnected: (connected: boolean) => void;
-
-  // ── User ─────────────────────────────────────────────────────────
-  userId: string | null;
-  userEmail: string | null;
-  setUser: (id: string, email: string) => void;
-  clearUser: () => void;
 }
 
-export const useAppStore = create<AppState>()(
+import { createSelectors } from "./createSelectors";
+
+export const useAppStoreBase = create<AppState>()(
   persist(
     (set, get) => ({
       // ── Command Bar ───────────────────────────────────────────────
       commandBarOpen: false,
       setCommandBarOpen: (open) => set({ commandBarOpen: open }),
       toggleCommandBar: () => set((s) => ({ commandBarOpen: !s.commandBarOpen })),
+
+      // ── Window Layout ──────────────────────────────────────────────
+      isMaximized: false,
+      setIsMaximized: (isMaximized) => set({ isMaximized }),
 
       // ── Theme ──────────────────────────────────────────────────────
       theme: "dark",
@@ -59,30 +59,35 @@ export const useAppStore = create<AppState>()(
       syncProgress: null,
       setSyncProgress: (progress) => set({ syncProgress: progress }),
 
-      // ── Auth ───────────────────────────────────────────────────────
-      accessToken: null,
-      setAccessToken: (token) => set({ accessToken: token }),
-
       // ── WebSocket ──────────────────────────────────────────────────
       wsConnected: false,
       setWsConnected: (connected) => set({ wsConnected: connected }),
-
-      // ── User ───────────────────────────────────────────────────────
-      userId: null,
-      userEmail: null,
-      setUser: (id, email) => set({ userId: id, userEmail: email }),
-      clearUser: () =>
-        set({ userId: null, userEmail: null, accessToken: null }),
     }),
     {
       name: "atlas-app-store",
+      version: 1,
+      migrate: (persistedState: any, version: number) => {
+        if (version === 0) {
+          // v0 → v1: ensure theme has a valid default
+          return {
+            ...persistedState,
+            theme: persistedState.theme ?? "dark",
+          };
+        }
+        return persistedState as Pick<AppState, "theme">;
+      },
       // Only persist these fields to localStorage
       partialize: (state) => ({
         theme: state.theme,
-        accessToken: state.accessToken,
-        userId: state.userId,
-        userEmail: state.userEmail,
       }),
+      onRehydrateStorage: () => (state) => {
+        // Sync DOM dark class on rehydration so CSS variables apply immediately
+        if (state && typeof document !== "undefined") {
+          document.documentElement.classList.toggle("dark", state.theme === "dark");
+        }
+      },
     }
   )
 );
+
+export const useAppStore = createSelectors(useAppStoreBase);

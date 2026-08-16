@@ -5,9 +5,11 @@ const IV_LENGTH = 12;
 const SALT_LENGTH = 16;
 const TAG_LENGTH = 16;
 const KEY_LENGTH = 32;
-const ITERATIONS = 100000;
+const ITERATIONS = 600000;
 
 let globalEncryptionKey = "";
+let crossDeviceKey = "";
+let hashedEmailId = "";
 
 /**
  * Set the encryption key (derived from auth session token) to be used for encryption/decryption of tokens.
@@ -21,6 +23,32 @@ export function setEncryptionKey(key: string): void {
  */
 export function getEncryptionKey(): string {
   return globalEncryptionKey;
+}
+
+// Constant application-level salt for hashed email ID derivation.
+// Must NOT use the email as salt — that made the hash deterministic and precomputable.
+const EMAIL_ID_DERIVATION_SALT = "atlas-app-v1-email-id-derivation";
+
+export function setCrossDeviceDetails(email: string, password: string): void {
+  const salt = Buffer.from(email.toLowerCase(), "utf-8");
+  const key = pbkdf2Sync(password, salt, ITERATIONS, KEY_LENGTH, "sha256");
+  crossDeviceKey = key.toString("hex");
+  // Derive a stable per-email ID using a constant app-level salt (not the email itself)
+  hashedEmailId = pbkdf2Sync(email.toLowerCase(), EMAIL_ID_DERIVATION_SALT, 600_000, 32, "sha256").toString("hex");
+}
+
+export function getCrossDeviceKey(): string {
+  return crossDeviceKey;
+}
+
+export function getHashedEmailId(): string {
+  return hashedEmailId;
+}
+
+export function clearKeys(): void {
+  globalEncryptionKey = "";
+  crossDeviceKey = "";
+  hashedEmailId = "";
 }
 
 /**

@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, useRef, useCallback, useEffect, Suspense, type KeyboardEvent, memo } from "react";
-import { useSearchParams } from "next/navigation";
+import { useSearchParams, useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
+import { AgentDesignSystemShell } from "@/components/ui/AgentDesignSystemShell";
 import {
   Send,
   Mail,
@@ -13,15 +14,18 @@ import {
   CheckSquare,
   Check,
   X,
-  Loader2,
   ExternalLink,
   ArrowDown,
-  Mic,
+  Github,
+  Slack,
+  BookOpen,
+  ChevronRight,
+  ChevronDown,
 } from "lucide-react";
+import { Spinner } from "@/components/ui/Spinner";
 import { useAuthStore } from "@/lib/store/useAuthStore";
-import { useSpeechToText } from "@/lib/hooks/useSpeechToText";
-import {
-  useChatStore,
+
+import { useChatStore,
   type ChatMessage as StoredChatMessage,
   type SearchResult,
   type ActionSuggestion,
@@ -30,6 +34,11 @@ import {
 } from "@/lib/store/useChatStore";
 import { cn } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
+import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+import { oneDark } from "react-syntax-highlighter/dist/cjs/styles/prism";
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -53,7 +62,7 @@ export const snappySpring = { type: "spring", stiffness: 500, damping: 30 };
 
 const typeIcon: Record<string, React.ReactNode> = {
   email: <Mail size={16} />,
-  pr: <GitPullRequest size={16} />,
+  pr: <Github size={16} />,
   issue: <AlertCircle size={16} />,
   calendar: <Calendar size={16} />,
   document: <FileText size={16} />,
@@ -92,32 +101,7 @@ function generateId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
-/**
- * Strip common markdown artifacts from assistant messages.
- * Applied only to final (non-streaming) assistant content.
- */
-function stripMarkdown(text: string): string {
-  let result = text;
-  // Remove heading markers at line start: "# ", "## ", "### ", etc.
-  result = result.replace(/^#{1,6}\s+/gm, "");
-  // Remove bold: **text** or __text__
-  result = result.replace(/\*\*(.+?)\*\*/g, "$1");
-  result = result.replace(/__(.+?)__/g, "$1");
-  // Remove italic: *text* or _text_ (single)
-  result = result.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, "$1");
-  result = result.replace(/(?<!_)_(?!_)(.+?)(?<!_)_(?!_)/g, "$1");
-  // Remove inline code: `code`
-  result = result.replace(/`([^`]+)`/g, "$1");
-  // Replace bullet markers at line start: "* " or "- " → "– "
-  result = result.replace(/^[\*\-]\s+/gm, "– ");
-  
-  // Aggressively remove stray **, #, and backticks
-  result = result.replace(/\*\*/g, "");
-  result = result.replace(/#/g, "");
-  result = result.replace(/`/g, "");
-  
-  return result;
-}
+// Strip markdown logic is no longer needed since we are natively rendering markdown!
 
 /**
  * Filter results to only include those relevant to the response text.
@@ -156,7 +140,7 @@ function hasElectronIPC(): boolean {
 
 function StreamingIndicator() {
   return (
-    <span className="inline-block w-0.5 h-[1em] bg-[var(--text-muted)] animate-pulse ml-0.5 align-middle" />
+    <span className="inline-block w-2 h-[1em] bg-white rounded-[1px] animate-pulse ml-1 align-middle -translate-y-[1px]" />
   );
 }
 
@@ -174,10 +158,10 @@ function formatServerName(server: string): string {
 
 const ToolExecutionCard = memo(function ToolExecutionCard({ tool, onRetry }: { tool: ToolExecution; onRetry?: (toolId: string) => void }) {
   return (
-    <motion.div
+    <AgentDesignSystemShell
       className={cn(
-        "flex items-center justify-between gap-2 px-3 py-2 rounded-lg",
-        tool.status === "failed" ? "border-red-500/20 bg-red-500/5" : "glass-panel"
+        "flex items-center justify-between gap-2 px-3 py-2 w-full max-w-2xl",
+        tool.status === "failed" ? "bg-red-500/5" : "bg-[var(--bg-secondary)]"
       )}
       initial={{ opacity: 0, height: 0, scale: 0.95 }}
       animate={{ opacity: 1, height: "auto", scale: 1 }}
@@ -185,13 +169,13 @@ const ToolExecutionCard = memo(function ToolExecutionCard({ tool, onRetry }: { t
     >
       <div className="flex items-center gap-2">
         {tool.status === "executing" ? (
-          <Loader2 size={12} className="text-white/40 animate-spin" />
+          <Spinner size="xs" className="border-[var(--text-muted)] border-t-[var(--text-muted)]" />
         ) : tool.status === "failed" ? (
           <X size={12} className="text-red-400" />
         ) : (
-          <Check size={12} className="text-white/50" />
+          <Check size={12} className="text-[var(--text-muted)]" />
         )}
-        <span className={cn("text-[12px]", tool.status === "failed" ? "text-red-400/90" : "text-white/50")}>
+        <span className={cn("text-[12px]", tool.status === "failed" ? "text-red-400/90" : "text-[var(--text-muted)]")}>
           {formatServerName(tool.server)} {tool.status === "failed" ? "Failed" : ""}
         </span>
       </div>
@@ -203,7 +187,7 @@ const ToolExecutionCard = memo(function ToolExecutionCard({ tool, onRetry }: { t
           Retry
         </button>
       )}
-    </motion.div>
+    </AgentDesignSystemShell>
   );
 }, (prev, next) => JSON.stringify(prev.tool) === JSON.stringify(next.tool));
 
@@ -226,7 +210,14 @@ function formatSourceName(source: string): string {
 }
 
 const ResultCard = memo(function ResultCard({ result }: { result: SearchResult }) {
-  const icon = typeIcon[result.type] ?? <FileText size={15} />;
+  let icon = typeIcon[result.type] ?? <FileText size={15} />;
+  
+  // Enhance source icons based on name
+  const sourceName = formatSourceName(result.source).toLowerCase();
+  if (sourceName.includes("github")) icon = <Github size={15} />;
+  if (sourceName.includes("slack")) icon = <Slack size={15} />;
+  if (sourceName.includes("notion")) icon = <BookOpen size={15} />;
+  if (sourceName.includes("google")) icon = <Mail size={15} />;
 
   const handleClick = () => {
     if (result.url) {
@@ -235,8 +226,8 @@ const ResultCard = memo(function ResultCard({ result }: { result: SearchResult }
   };
 
   return (
-    <motion.div
-      className="group cursor-pointer rounded-xl glass-panel hover:bg-white/[0.04] transition-all duration-300"
+    <AgentDesignSystemShell
+      className="group cursor-pointer bg-[var(--bg-secondary)] hover:bg-[var(--bg-tertiary)] transition-all duration-300 w-full max-w-2xl"
       initial={{ opacity: 0, y: 10, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       whileHover={{ y: -2, scale: 1.01 }}
@@ -247,12 +238,12 @@ const ResultCard = memo(function ResultCard({ result }: { result: SearchResult }
       <div className="px-4 py-3">
         {/* Top row: icon + source name + timestamp */}
         <div className="flex items-center gap-2 mb-2">
-          <span className="text-white/50">{icon}</span>
-          <span className="text-[12px] font-medium text-white/50">
+          <span className="text-[var(--text-muted)]">{icon}</span>
+          <span className="text-[12px] font-medium text-[var(--text-muted)]">
             {formatSourceName(result.source)}
           </span>
           {result.timestamp && (
-            <span className="text-[11px] text-white/30 ml-auto">
+            <span className="text-[11px] text-[var(--text-muted)] opacity-70 ml-auto">
               {(() => {
                 try {
                   return formatDistanceToNow(new Date(result.timestamp), { addSuffix: true });
@@ -263,25 +254,88 @@ const ResultCard = memo(function ResultCard({ result }: { result: SearchResult }
             </span>
           )}
           {result.url && (
-            <ExternalLink size={11} className="text-white/20 opacity-0 group-hover:opacity-100 transition-opacity" />
+            <ExternalLink size={11} className="text-[var(--text-muted)] opacity-50 opacity-0 group-hover:opacity-100 transition-opacity" />
           )}
         </div>
 
         {/* Title */}
-        <h4 className="text-[13px] font-medium text-white/90 leading-snug line-clamp-1 mb-1">
+        <h4 className="text-[13px] font-medium text-[var(--text-primary)] leading-snug line-clamp-1 mb-1">
           {result.title}
         </h4>
 
         {/* Excerpt */}
         {result.excerpt && (
-          <p className="text-[12px] text-white/40 leading-relaxed line-clamp-2">
+          <p className="text-[12px] text-[var(--text-muted)] leading-relaxed line-clamp-2">
             {result.excerpt}
           </p>
         )}
       </div>
-    </motion.div>
+    </AgentDesignSystemShell>
   );
 }, (prev, next) => JSON.stringify(prev.result) === JSON.stringify(next.result));
+
+const ReferencesAccordion = memo(function ReferencesAccordion({
+  tools,
+  results,
+  isStreaming,
+  onRetryTool,
+}: {
+  tools?: ToolExecution[];
+  results?: SearchResult[];
+  isStreaming?: boolean;
+  onRetryTool?: (toolId: string) => void;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+
+  const hasTools = tools && tools.length > 0;
+  const hasResults = results && results.length > 0;
+
+  if (!hasTools && !hasResults) return null;
+
+  const expanded = Boolean(isStreaming || isOpen);
+  const ChevronIcon = expanded ? ChevronDown : ChevronRight;
+
+  return (
+    <div className="flex flex-col gap-2 my-1 w-full max-w-2xl">
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors w-fit"
+      >
+        <span>Show references</span>
+        <ChevronIcon size={14} />
+      </button>
+
+      <AnimatePresence>
+        {expanded && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.2 }}
+            className="flex flex-col gap-2 overflow-hidden w-full"
+          >
+            {hasTools && (
+              <div className="flex flex-col gap-1.5 w-full">
+                {tools.map((tool) => (
+                  <ToolExecutionCard key={tool.id} tool={tool} onRetry={onRetryTool} />
+                ))}
+              </div>
+            )}
+
+            {hasResults && (
+              <div className="flex flex-col gap-2 w-full">
+                {results.map((result) => (
+                  <ResultCard key={result.id} result={result} />
+                ))}
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+});
 
 
 function getActionIcon(actionType: string): React.ReactNode {
@@ -306,21 +360,21 @@ const ActionCard = memo(function ActionCard({
   const isResolved = action.status !== "pending";
 
   return (
-    <motion.div
+    <AgentDesignSystemShell
       className={cn(
-        "p-2.5 rounded-2xl border bg-[var(--bg-tertiary)] transition-all duration-200",
+        "p-2.5 bg-[var(--bg-tertiary)] transition-all duration-200",
         action.status === "approved"
-          ? "border-green-500/30 bg-green-500/5"
+          ? "bg-green-500/5"
           : action.status === "rejected"
-            ? "border-red-500/30 bg-red-500/5 opacity-60"
-            : "border-[var(--accent)]/20"
+            ? "bg-red-500/5 opacity-60"
+            : ""
       )}
       initial={{ opacity: 0, scale: 0.97 }}
       animate={{ opacity: 1, scale: 1 }}
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-white/50">
+          <span className="text-[var(--text-muted)]">
             {getActionIcon(action.type)}
           </span>
           <div className="min-w-0">
@@ -361,7 +415,7 @@ const ActionCard = memo(function ActionCard({
           </span>
         )}
       </div>
-    </motion.div>
+    </AgentDesignSystemShell>
   );
 }, (prev, next) => JSON.stringify(prev.action) === JSON.stringify(next.action));
 
@@ -391,27 +445,24 @@ const DraftCard = memo(function DraftCard({
   );
 
   return (
-    <motion.div
-      className="relative group"
+    <AgentDesignSystemShell
+      className="relative group w-full"
       initial={{ opacity: 0, y: 8, scale: 0.97 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={{ type: "spring", stiffness: 400, damping: 30 }}
     >
-      {/* Gradient border */}
-      <div className="absolute -inset-[1px] rounded-2xl bg-gradient-to-b from-white/[0.08] to-white/[0.02]" />
-
-      <div className="relative rounded-2xl bg-[#111113]/90 backdrop-blur-xl overflow-hidden">
+      <div className="relative bg-[var(--bg-secondary)] overflow-hidden">
         {/* Header */}
-        <div className="flex items-center gap-2 px-4 py-3 border-b border-white/[0.06]">
-          <span className="text-white/70">{getActionIcon(draft.actionType)}</span>
-          <span className="text-xs font-semibold text-white/70 uppercase tracking-wide">
+        <div className="flex items-center gap-2 px-4 py-3">
+          <span className="text-[var(--text-secondary)]">{getActionIcon(draft.actionType)}</span>
+          <span className="text-xs font-semibold text-[var(--text-secondary)] uppercase tracking-wide">
             {getDraftTypeLabel(draft.actionType)}
           </span>
         </div>
 
         {/* Meta fields */}
         {metaFields.length > 0 && (
-          <div className="px-4 py-2.5 space-y-1.5 border-b border-white/[0.04]">
+          <div className="px-4 py-2.5 space-y-1.5">
             {metaFields.map(([key, value]) => (
               <div key={key} className="flex items-center gap-2">
                 <span className="text-[10px] font-medium text-[var(--text-muted)] uppercase tracking-wider w-14 flex-shrink-0">
@@ -435,7 +486,7 @@ const DraftCard = memo(function DraftCard({
         )}
 
         {/* Action buttons */}
-        <div className="px-4 py-3 border-t border-white/[0.06]">
+        <div className="px-4 py-3">
           {isPending && (
             <div className="flex items-center gap-2">
               <button
@@ -467,7 +518,7 @@ const DraftCard = memo(function DraftCard({
 
           {isExecuting && (
             <div className="flex items-center justify-center gap-2 py-2">
-              <div className="w-4 h-4 rounded-full border-2 border-white/20 border-t-white/80 animate-spin" />
+              <Spinner size="sm" />
               <span className="text-xs text-[var(--text-secondary)]">Executing…</span>
             </div>
           )}
@@ -502,46 +553,45 @@ const DraftCard = memo(function DraftCard({
           )}
         </div>
       </div>
-    </motion.div>
+    </AgentDesignSystemShell>
   );
 }, (prev, next) => JSON.stringify(prev.draft) === JSON.stringify(next.draft));
 
 
 function DraftCardSkeleton() {
   return (
-    <motion.div
+    <AgentDesignSystemShell
       className="relative group w-full mt-2"
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
     >
-      <div className="absolute -inset-[1px] rounded-2xl bg-gradient-to-b from-white/[0.08] to-white/[0.02]" />
-      <div className="relative rounded-2xl bg-[#111113]/90 backdrop-blur-xl overflow-hidden p-4">
+      <div className="relative rounded-2xl bg-[var(--bg-secondary)] overflow-hidden p-4">
         <div className="flex items-center gap-3 mb-4">
-          <div className="w-5 h-5 rounded-md bg-white/10 animate-pulse" />
-          <div className="w-24 h-4 rounded-md bg-white/10 animate-pulse" />
+          <div className="w-5 h-5 rounded-md bg-[var(--bg-tertiary)] animate-pulse" />
+          <div className="w-24 h-4 rounded-md bg-[var(--bg-tertiary)] animate-pulse" />
         </div>
-        <div className="space-y-3 mb-4 pb-4 border-b border-white/[0.04]">
+        <div className="space-y-3 mb-4 pb-4">
           <div className="flex items-center gap-2">
-             <div className="w-12 h-3 rounded bg-white/5 animate-pulse" />
-             <div className="w-48 h-3 rounded bg-white/10 animate-pulse" />
+             <div className="w-12 h-3 rounded bg-[var(--bg-secondary)] animate-pulse" />
+             <div className="w-48 h-3 rounded bg-[var(--bg-tertiary)] animate-pulse" />
           </div>
           <div className="flex items-center gap-2">
-             <div className="w-12 h-3 rounded bg-white/5 animate-pulse" />
-             <div className="w-32 h-3 rounded bg-white/10 animate-pulse" />
+             <div className="w-12 h-3 rounded bg-[var(--bg-secondary)] animate-pulse" />
+             <div className="w-32 h-3 rounded bg-[var(--bg-tertiary)] animate-pulse" />
           </div>
         </div>
         <div className="space-y-2 mb-4">
-          <div className="w-full h-3 rounded bg-white/10 animate-pulse" />
-          <div className="w-[90%] h-3 rounded bg-white/10 animate-pulse" />
-          <div className="w-[95%] h-3 rounded bg-white/10 animate-pulse" />
-          <div className="w-[80%] h-3 rounded bg-white/10 animate-pulse" />
+          <div className="w-full h-3 rounded bg-[var(--bg-tertiary)] animate-pulse" />
+          <div className="w-[90%] h-3 rounded bg-[var(--bg-tertiary)] animate-pulse" />
+          <div className="w-[95%] h-3 rounded bg-[var(--bg-tertiary)] animate-pulse" />
+          <div className="w-[80%] h-3 rounded bg-[var(--bg-tertiary)] animate-pulse" />
         </div>
-        <div className="flex items-center gap-2 pt-2 border-t border-white/[0.06]">
-          <Loader2 size={12} className="text-[var(--accent)] animate-spin" />
+        <div className="flex items-center gap-2 pt-2">
+          <Spinner size="xs" className="border-[var(--text-muted)] border-t-[var(--accent)]" />
           <span className="text-[11px] text-[var(--text-secondary)]">Generating draft...</span>
         </div>
       </div>
-    </motion.div>
+    </AgentDesignSystemShell>
   );
 }
 
@@ -552,7 +602,6 @@ const ChatMessageBubble = memo(function ChatMessageBubble({
   onApproveDraft,
   onRejectDraft,
   onRetryTool,
-  userAvatar,
 }: {
   message: ChatMessage;
   onApproveAction: (actionId: string) => void;
@@ -560,74 +609,93 @@ const ChatMessageBubble = memo(function ChatMessageBubble({
   onApproveDraft: (executionId: string) => void;
   onRejectDraft: (executionId: string) => void;
   onRetryTool?: (toolId: string) => void;
-  userAvatar?: string | null;
 }) {
   const isUser = message.role === "user";
 
   return (
     <motion.div
       className={cn("flex gap-3 max-w-[85%]", isUser ? "ml-auto flex-row-reverse" : "mr-auto")}
-      initial={{ opacity: 0, y: 12, scale: 0.95 }}
+      initial={{ opacity: 0, y: 10, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.95 }}
+      exit={{ opacity: 0, scale: 0.98 }}
       transition={snappySpring}
-      layout
     >
-      {/* Avatar */}
-      <div
-        className={cn(
-          "flex-shrink-0 w-7 h-7 rounded-full flex items-center justify-center mt-1",
-          isUser ? "bg-[var(--accent)]/15" : "bg-white"
-        )}
-      >
-        {isUser ? (
-          userAvatar ? (
-            <img src={userAvatar} alt="You" className="w-full h-full object-cover rounded-full" />
-          ) : (
-            <span className="text-[10px] font-semibold text-[var(--accent)]">
-              {(() => {
-                const { user } = useAuthStore.getState();
-                return user?.full_name?.[0]?.toUpperCase() || user?.email?.[0]?.toUpperCase() || 'U';
-              })()}
-            </span>
-          )
-        ) : (
-          <img src="/logo.png" alt="Atlas" className="w-5 h-5" />
-        )}
-      </div>
+      {/* Avatar Removed */}
 
       {/* Content */}
       <div className="flex flex-col gap-2 min-w-0 overflow-x-hidden">
         <div
           className={cn(
-            "py-1 text-[15px] leading-relaxed break-word text-[var(--text-primary)]",
+            "px-4 py-3 rounded-2xl text-[15px] leading-relaxed break-word w-full max-w-3xl",
+            isUser ? "bg-[var(--accent)] text-[var(--bg-primary)] rounded-tr-sm" : "text-[var(--text-primary)] rounded-tl-sm",
             !isUser && message.streaming && message.content.trim().startsWith('{') && "hidden"
           )}
         >
-          <span className="whitespace-pre-wrap">
-            {/* Strip markdown from final assistant messages; leave streaming/user messages untouched */}
-            {!isUser && !message.streaming ? stripMarkdown(message.content) : message.content}
-          </span>
+          {isUser ? (
+            <span className="whitespace-pre-wrap">{message.content}</span>
+          ) : (
+            <div className="prose prose-invert max-w-none prose-p:leading-relaxed prose-pre:p-0 prose-pre:bg-transparent">
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  code({ node, inline, className, children, ...props }: any) {
+                    const match = /language-(\w+)/.exec(className || "");
+                    return !inline ? (
+                      <div className="rounded-xl overflow-hidden my-4 bg-[#282c34]">
+                        <div className="flex items-center justify-between px-4 py-2 bg-black/40">
+                          <span className="text-xs font-mono text-[var(--text-muted)]">{match?.[1] || "text"}</span>
+                          <button 
+                            onClick={() => navigator.clipboard.writeText(String(children).replace(/\n$/, "")).catch(() => {})}
+                            className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors flex items-center gap-1"
+                          >
+                            Copy
+                          </button>
+                        </div>
+                        <SyntaxHighlighter
+                          {...props}
+                          style={oneDark}
+                          language={match?.[1] || "text"}
+                          PreTag="div"
+                          customStyle={{ margin: 0, padding: "1rem", backgroundColor: "transparent" }}
+                        >
+                          {String(children).replace(/\n$/, "")}
+                        </SyntaxHighlighter>
+                      </div>
+                    ) : (
+                      <code {...props} className="bg-[var(--bg-tertiary)] rounded-md px-1.5 py-0.5 text-[0.9em] font-mono text-[var(--text-primary)]">
+                        {children}
+                      </code>
+                    );
+                  },
+                  p: ({ children }) => <p className="mb-4 last:mb-0 leading-relaxed text-[15px]">{children}</p>,
+                  a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-[var(--accent)] hover:underline">{children}</a>,
+                  ul: ({ children }) => <ul className="list-disc list-outside ml-5 mb-4 space-y-1">{children}</ul>,
+                  ol: ({ children }) => <ol className="list-decimal list-outside ml-5 mb-4 space-y-1">{children}</ol>,
+                  li: ({ children }) => <li className="pl-1 text-[15px]">{children}</li>,
+                  h1: ({ children }) => <h1 className="text-xl font-bold mb-4 mt-6 text-[var(--text-primary)]">{children}</h1>,
+                  h2: ({ children }) => <h2 className="text-lg font-bold mb-3 mt-5 text-[var(--text-primary)]">{children}</h2>,
+                  h3: ({ children }) => <h3 className="text-base font-bold mb-2 mt-4 text-[var(--text-primary)]">{children}</h3>,
+                  table: ({ children }) => <div className="overflow-x-auto mb-4 rounded-lg"><table className="min-w-full divide-y divide-white/10">{children}</table></div>,
+                  thead: ({ children }) => <thead className="bg-[var(--bg-secondary)]">{children}</thead>,
+                  th: ({ children }) => <th className="px-4 py-2 text-left text-xs font-medium text-[var(--text-secondary)] uppercase tracking-wider">{children}</th>,
+                  td: ({ children }) => <td className="px-4 py-2 text-sm text-[var(--text-primary)]">{children}</td>,
+                  blockquote: ({ children }) => <blockquote className="pl-4 italic text-[var(--text-primary)]/60 mb-4">{children}</blockquote>,
+                }}
+              >
+                {message.content}
+              </ReactMarkdown>
+            </div>
+          )}
           {message.streaming && <StreamingIndicator />}
         </div>
 
-        {/* Tool Execution Cards */}
-        {message.toolExecutions && message.toolExecutions.length > 0 && (
-          <div className="flex flex-col gap-1">
-            {message.toolExecutions.map((tool) => (
-              <ToolExecutionCard key={tool.id} tool={tool} onRetry={onRetryTool} />
-            ))}
-          </div>
-        )}
-
-        {/* Result Cards */}
-        {message.results && message.results.length > 0 && (
-          <div className="flex flex-col gap-2">
-            {message.results.map((result) => (
-              <ResultCard key={result.id} result={result} />
-            ))}
-          </div>
-        )}
+        {/* References Accordion */}
+        <ReferencesAccordion
+          tools={message.toolExecutions}
+          results={message.results}
+          isStreaming={message.streaming}
+          onRetryTool={onRetryTool}
+        />
 
         {/* Action Cards */}
         {message.actions && message.actions.length > 0 && (
@@ -656,7 +724,7 @@ const ChatMessageBubble = memo(function ChatMessageBubble({
       </div>
     </motion.div>
   );
-}, (prev, next) => JSON.stringify(prev.message) === JSON.stringify(next.message) && prev.userAvatar === next.userAvatar);
+}, (prev, next) => JSON.stringify(prev.message) === JSON.stringify(next.message));
 
 function ChatInput({
   onSend,
@@ -674,29 +742,9 @@ function ChatInput({
   onRemoveAttachment?: (index: number) => void;
 }) {
   const [text, setText] = useState("");
-  const [preDictationText, setPreDictationText] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const { isListening, transcript, toggleListening } = useSpeechToText();
-
-  useEffect(() => {
-    if (isListening) {
-      const base = preDictationText.trim();
-      setText(base ? base + (transcript ? " " + transcript : "") : transcript);
-    }
-  }, [transcript, isListening, preDictationText]);
-
-  const handleToggleListening = () => {
-    if (!isListening) {
-      setPreDictationText(text);
-    }
-    toggleListening();
-  };
-
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    if (isListening) {
-      toggleListening(); // Stop dictation if the user manually types
-    }
     setText(e.target.value);
   };
 
@@ -730,40 +778,20 @@ function ChatInput({
   }, [text, autoResize]);
 
   return (
-    <div className="flex flex-col gap-2 px-4 py-2 rounded-2xl glass-panel shadow-lg border border-[var(--border-default)] transition-all duration-200">
+    <div className="flex flex-col gap-2 px-4 py-2 rounded-2xl bg-[var(--bg-secondary)] transition-all duration-200">
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-2 pt-1 pb-1">
           {attachments.map((file, i) => (
-            <div key={i} className="flex items-center gap-1 bg-white/10 rounded-md px-2 py-1 text-xs text-white">
+            <div key={i} className="flex items-center gap-1 bg-[var(--bg-tertiary)] rounded-md px-2 py-1 text-xs text-[var(--text-primary)]">
               <span className="truncate max-w-[150px]">{file.name}</span>
-              <button onClick={() => onRemoveAttachment?.(i)} className="text-white/50 hover:text-white transition-colors">
+              <button onClick={() => onRemoveAttachment?.(i)} className="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors">
                 <X size={12} />
               </button>
             </div>
           ))}
         </div>
       )}
-      <div className="flex items-end gap-2 w-full">
-      <button
-        onClick={handleToggleListening}
-        className={cn(
-          "flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center transition-all duration-150 mb-1",
-          isListening ? "text-[var(--accent)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-        )}
-        aria-label="Toggle speech to text"
-      >
-        {isListening ? (
-          <motion.div
-            animate={{ scale: [1, 1.2, 1] }}
-            transition={{ repeat: Infinity, duration: 1.5 }}
-            className="text-[var(--accent)] drop-shadow-[0_0_8px_rgba(var(--accent),0.8)]"
-          >
-            <Mic size={18} />
-          </motion.div>
-        ) : (
-          <Mic size={18} />
-        )}
-      </button>
+      <div className="flex items-end gap-2 w-full pl-2">
 
       <textarea
         ref={textareaRef}
@@ -791,7 +819,7 @@ function ChatInput({
           className={cn(
             "flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center transition-all duration-150 mb-1",
             (text.trim() || attachments.length > 0) && !disabled
-              ? "bg-[var(--accent)] text-[var(--bg-primary)] hover:bg-[var(--accent-hover)] shadow-sm"
+              ? "bg-[var(--accent)] text-[var(--bg-primary)] hover:bg-[var(--accent-hover)]"
               : "bg-transparent text-[var(--text-muted)] cursor-not-allowed"
           )}
           aria-label="Send message"
@@ -808,6 +836,7 @@ function ChatInput({
 // ── Main Page Component ─────────────────────────────────────────────────────
 
 export default function ChatPage() {
+
   return (
     <Suspense fallback={<ChatLoadingFallback />}>
       <ChatPageInner />
@@ -818,14 +847,21 @@ export default function ChatPage() {
 function ChatLoadingFallback() {
   return (
     <div className="flex flex-col h-full items-center justify-center">
-      <div className="w-5 h-5 border-2 border-[var(--text-muted)]/30 border-t-[var(--text-muted)] rounded-full animate-spin" />
+      <Spinner size="md" />
     </div>
   );
 }
 
 function ChatPageInner() {
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const searchParams = useSearchParams();
+  const router = useRouter();
   const conversationId = searchParams.get('id');
+  const t = searchParams.get('t');
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
     if (conversationId) {
@@ -897,29 +933,38 @@ function ChatPageInner() {
   }, []);
 
   useEffect(() => {
+    const isNavigation = conversationId !== conversationIdRef.current;
     conversationIdRef.current = conversationId;
+
     if (conversationId) {
       isFirstMessageRef.current = false;
-      const stored = useChatStore.getState().messages[conversationId];
-      if (stored && stored.length > 0) {
-        setMessages(stored.map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          results: m.results,
-          actions: m.actions,
-          toolExecutions: m.toolExecutions,
-          draft: m.draft,
-          timestamp: new Date(m.timestamp),
-        })));
+      if (isNavigation) {
+        const stored = useChatStore.getState().messages[conversationId];
+        if (stored && stored.length > 0) {
+          setMessages(stored.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            results: m.results,
+            actions: m.actions,
+            toolExecutions: m.toolExecutions,
+            draft: m.draft,
+            timestamp: new Date(m.timestamp),
+          })));
+        }
       }
     } else {
       // New chat — reset everything
+      abortRef.current?.abort();
+      unsubscribersRef.current.forEach((fn) => fn());
+      unsubscribersRef.current = [];
+
+
       setMessages([]);
       setStatus("idle");
       isFirstMessageRef.current = true;
     }
-  }, [conversationId]);
+  }, [conversationId, t]);
 
   useEffect(() => {
     const content = contentRef.current;
@@ -927,7 +972,7 @@ function ChatPageInner() {
 
     const observer = new ResizeObserver(() => {
       if (!isAutoScrollPausedRef.current) {
-        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
       }
     });
 
@@ -971,6 +1016,26 @@ function ChatPageInner() {
     setStatus("streaming");
 
     if (hasElectronIPC()) {
+      let convId = conversationIdRef.current;
+      if (isFirstMessageRef.current) {
+        isFirstMessageRef.current = false;
+        const title = text.slice(0, 50);
+        convId = useChatStore.getState().addConversation(title);
+        conversationIdRef.current = convId;
+        useChatStore.getState().setActiveConversation(convId);
+        router.replace(`/chat?id=${convId}`, { scroll: false });
+      }
+
+      if (convId) {
+        const userStoreMsg = {
+          id: userMsg.id,
+          role: "user" as const,
+          content: userMsg.content,
+          timestamp: userMsg.timestamp.toISOString(),
+        };
+        useChatStore.getState().addMessage(convId, userStoreMsg);
+      }
+
       // ── Electron IPC path ──
       // Clear previous unsubscribers (shouldn't be any, but defensive)
       unsubscribersRef.current.forEach((fn) => fn());
@@ -992,6 +1057,7 @@ function ChatPageInner() {
       };
 
       unsubStream = window.atlasElectron!.onWorkflowStream((token: string) => {
+        if (!mountedRef.current) return;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId ? { ...m, content: m.content + token } : m
@@ -1000,8 +1066,9 @@ function ChatPageInner() {
       });
 
       unsubTool = window.atlasElectron!.onWorkflowToolExecuting((data: any) => {
+        if (!mountedRef.current) return;
         const toolExec: ToolExecution = {
-          id: generateId(),
+          id: data.id ?? generateId(),
           server: data.server ?? "mcp",
           tool: data.tool ?? "unknown",
           status: "executing",
@@ -1016,6 +1083,7 @@ function ChatPageInner() {
       });
 
       unsubApproval = window.atlasElectron!.onWorkflowApprovalNeeded((data: any) => {
+        if (!mountedRef.current) return;
         const action: ActionSuggestion = {
           id: data.executionId ?? generateId(),
           type: data.actionType ?? data.tool ?? "action",
@@ -1034,6 +1102,7 @@ function ChatPageInner() {
 
       // Listen for draft-ready events from the orchestrator
       unsubDraft = window.atlasElectron!.onWorkflowDraftReady((data: any) => {
+        if (!mountedRef.current) return;
         const draft: DraftData = {
           executionId: data.executionId,
           actionType: data.actionType,
@@ -1048,6 +1117,10 @@ function ChatPageInner() {
       });
 
       unsubEnd = window.atlasElectron!.onWorkflowComplete((data: any) => {
+        if (!mountedRef.current) return;
+        
+        let finalAssistantMsg: ChatMessage | undefined;
+
         setMessages((prev) => {
           const updated = prev.map((m) => {
             if (m.id !== assistantId) return m;
@@ -1064,13 +1137,23 @@ function ChatPageInner() {
               updatedDraft = { ...updatedDraft, status: "done" as const };
             }
 
-            return {
+            let finalContent = m.content || data?.response || "";
+            if (data?.error) {
+              const errMsg = `\n\n> **System Notice:** The workflow encountered an error: ${data.error}`;
+              finalContent += errMsg;
+            }
+
+            if (!finalContent.trim() && !updatedDraft && filteredResults.length === 0 && (!m.toolExecutions || m.toolExecutions.length === 0)) {
+              finalContent = "I'm sorry, but I couldn't generate a response. Please check your connection to Ollama.";
+            }
+
+            finalAssistantMsg = {
               ...m,
               streaming: false,
-              content: m.content || data?.response || "",
+              content: finalContent,
               results: filteredResults.length > 0 ? filteredResults : undefined,
-              toolExecutions: m.toolExecutions?.map((t, idx) => {
-                const backendTool = data?.toolCalls?.[idx];
+              toolExecutions: m.toolExecutions?.map((t) => {
+                const backendTool = data?.toolCalls?.find((bt: any) => bt.id === t.id);
                 const hasError = backendTool?.result?.error != null || backendTool?.error != null;
                 return {
                   ...t,
@@ -1080,36 +1163,28 @@ function ChatPageInner() {
               }),
               draft: updatedDraft,
             };
+            return finalAssistantMsg;
           });
 
-          // Save messages to store with full card data
-          let convId = conversationIdRef.current;
-          if (isFirstMessageRef.current) {
-            isFirstMessageRef.current = false;
-            const title = text.slice(0, 50);
-            convId = useChatStore.getState().addConversation(title);
-            conversationIdRef.current = convId;
-          }
-          if (convId) {
-            const finalAssistant = updated.find((m) => m.id === assistantId);
-            const userStoreMsg: StoredChatMessage = {
-              id: userMsg.id,
-              role: "user",
-              content: userMsg.content,
-              timestamp: userMsg.timestamp.toISOString(),
-            };
-            const assistantStoreMsg: StoredChatMessage = {
-              id: assistantId,
-              role: "assistant",
-              content: finalAssistant?.content ?? "",
-              timestamp: new Date().toISOString(),
-              results: finalAssistant?.results,
-              actions: finalAssistant?.actions,
-              toolExecutions: finalAssistant?.toolExecutions,
-              draft: finalAssistant?.draft,
-            };
-            useChatStore.getState().addMessage(convId, userStoreMsg);
-            useChatStore.getState().addMessage(convId, assistantStoreMsg);
+          // Perform side effects outside of the state updater
+          if (finalAssistantMsg) {
+            setTimeout(() => {
+              if (mountedRef.current) {
+                const assistantStoreMsg = {
+                  id: finalAssistantMsg!.id,
+                  role: finalAssistantMsg!.role,
+                  content: finalAssistantMsg!.content,
+                  results: finalAssistantMsg!.results,
+                  actions: finalAssistantMsg!.actions,
+                  toolExecutions: finalAssistantMsg!.toolExecutions,
+                  draft: finalAssistantMsg!.draft,
+                  timestamp: finalAssistantMsg!.timestamp as any,
+                };
+                if (convId) {
+                  useChatStore.getState().addMessage(convId, assistantStoreMsg);
+                }
+              }
+            }, 0);
           }
 
           return updated;
@@ -1125,13 +1200,17 @@ function ChatPageInner() {
 
       try {
         // Send attachments to backend by parsing them if in Electron
-        let parsedAttachments = [];
+        const parsedAttachments = [];
         if (files.length > 0 && window.atlasElectron?.parseFile) {
            for (const file of files) {
               const path = (file as any).path;
               if (path) {
-                const parsed = await window.atlasElectron.parseFile(path);
-                parsedAttachments.push(parsed);
+                try {
+                  const parsed = await window.atlasElectron.parseFile(path);
+                  parsedAttachments.push(parsed);
+                } catch (err) {
+                  console.warn("[Atlas] Failed to parse file:", err);
+                }
               }
            }
         }
@@ -1147,8 +1226,9 @@ function ChatPageInner() {
         }
 
         await window.atlasElectron!.executeWorkflow(finalPrompt);
-        // Set a timeout — if workflow-complete doesn't fire within 90s, recover
+        // Set a timeout — if workflow-complete doesn't fire within 5 minutes, recover
         setTimeout(() => {
+          if (!mountedRef.current) return;
           setStatus((currentStatus) => {
             if (currentStatus !== "idle") {
               setMessages((prev) =>
@@ -1163,8 +1243,9 @@ function ChatPageInner() {
             }
             return currentStatus;
           });
-        }, 90000);
+        }, 300000);
       } catch (err: unknown) {
+        if (!mountedRef.current) return;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
@@ -1176,6 +1257,26 @@ function ChatPageInner() {
         cleanupAll();
       }
     } else {
+      let convId = conversationIdRef.current;
+      if (isFirstMessageRef.current) {
+        isFirstMessageRef.current = false;
+        const title = text.slice(0, 50);
+        convId = useChatStore.getState().addConversation(title);
+        conversationIdRef.current = convId;
+        useChatStore.getState().setActiveConversation(convId);
+        router.replace(`/chat?id=${convId}`, { scroll: false });
+      }
+
+      if (convId) {
+        const userStoreMsg = {
+          id: userMsg.id,
+          role: "user" as const,
+          content: userMsg.content,
+          timestamp: userMsg.timestamp.toISOString(),
+        };
+        useChatStore.getState().addMessage(convId, userStoreMsg);
+      }
+
       // ── HTTP fallback (dev mode / browser) ──
       abortRef.current?.abort();
       abortRef.current = new AbortController();
@@ -1184,6 +1285,7 @@ function ChatPageInner() {
         const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
         const token = useAuthStore.getState().accessToken;
 
+        if (!mountedRef.current) return;
         setMessages((prev) =>
           prev.map((m) => (m.id === assistantId ? { ...m, content: "Searching across your sources…" } : m))
         );
@@ -1214,6 +1316,7 @@ function ChatPageInner() {
           responseText = `Found ${resultCount} result${resultCount !== 1 ? "s" : ""} for "${rewrittenQuery}":`;
         }
 
+        if (!mountedRef.current) return;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
@@ -1223,32 +1326,20 @@ function ChatPageInner() {
         );
 
         // Save to store with results
-        let convId = conversationIdRef.current;
-        if (isFirstMessageRef.current) {
-          isFirstMessageRef.current = false;
-          const title = text.slice(0, 50);
-          convId = useChatStore.getState().addConversation(title);
-          conversationIdRef.current = convId;
-        }
+        const convId = conversationIdRef.current;
         if (convId) {
-          const userStoreMsg: StoredChatMessage = {
-            id: userMsg.id,
-            role: "user",
-            content: userMsg.content,
-            timestamp: userMsg.timestamp.toISOString(),
-          };
-          const assistantStoreMsg: StoredChatMessage = {
+          const assistantStoreMsg = {
             id: assistantId,
-            role: "assistant",
+            role: "assistant" as const,
             content: responseText,
             timestamp: new Date().toISOString(),
             results,
           };
-          useChatStore.getState().addMessage(convId, userStoreMsg);
           useChatStore.getState().addMessage(convId, assistantStoreMsg);
         }
       } catch (err: unknown) {
         if ((err as Error)?.name === "AbortError") return;
+        if (!mountedRef.current) return;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
@@ -1257,11 +1348,31 @@ function ChatPageInner() {
           )
         );
       } finally {
-        setStatus("idle");
+        if (mountedRef.current) setStatus("idle");
       }
     }
     setAttachments([]); // Clear attachments after send
   }, []);
+
+  // ── Global event and URL parameter injection ───────────────────────────
+  useEffect(() => {
+    const q = searchParams.get('q');
+    if (q) {
+      const newUrl = new URL(window.location.href);
+      newUrl.searchParams.delete('q');
+      window.history.replaceState({}, '', newUrl);
+      sendMessage(q);
+    }
+
+    const handleInjectChat = (e: Event) => {
+      const customEvent = e as CustomEvent<{ message: string }>;
+      if (customEvent.detail?.message) {
+        sendMessage(customEvent.detail.message);
+      }
+    };
+    window.addEventListener('atlas:inject_chat', handleInjectChat);
+    return () => window.removeEventListener('atlas:inject_chat', handleInjectChat);
+  }, [searchParams, sendMessage]);
 
   // ── Stop handler ───────────────────────────────────────────────────────
 
@@ -1298,7 +1409,7 @@ function ChatPageInner() {
       }))
     );
     if (hasElectronIPC()) {
-      window.atlasElectron!.approveAction(actionId);
+      window.atlasElectron!.approveAction(actionId).catch(console.error);
     }
   }, []);
 
@@ -1310,7 +1421,7 @@ function ChatPageInner() {
       }))
     );
     if (hasElectronIPC()) {
-      window.atlasElectron!.rejectAction(actionId);
+      window.atlasElectron!.rejectAction(actionId).catch(console.error);
     }
   }, []);
 
@@ -1324,7 +1435,7 @@ function ChatPageInner() {
       }))
     );
     if (hasElectronIPC()) {
-      window.atlasElectron!.approveAction(executionId);
+      window.atlasElectron!.approveAction(executionId).catch(console.error);
     }
   }, []);
 
@@ -1338,16 +1449,12 @@ function ChatPageInner() {
       }))
     );
     if (hasElectronIPC()) {
-      window.atlasElectron!.rejectAction(executionId);
+      window.atlasElectron!.rejectAction(executionId).catch(console.error);
     }
   }, []);
 
   const handleRetryTool = useCallback((toolId: string) => {
     sendMessage("Retry that tool");
-  }, [sendMessage]);
-
-  const handleSuggestionClick = useCallback((suggestion: string) => {
-    sendMessage(suggestion);
   }, [sendMessage]);
 
   // ── Render ─────────────────────────────────────────────────────────────
@@ -1360,64 +1467,83 @@ function ChatPageInner() {
       onDrop={handleDrop}
     >
       {isDragging && (
-        <div className="absolute inset-0 z-50 bg-black/60 flex items-center justify-center backdrop-blur-sm rounded-xl border-2 border-dashed border-[var(--accent)]">
-          <div className="text-white text-2xl font-bold flex flex-col items-center gap-4">
+        <div className="absolute inset-0 z-50 bg-black/60 flex items-center justify-center backdrop-blur-sm rounded-xl">
+          <div className="text-[var(--text-primary)] text-2xl font-bold flex flex-col items-center gap-4">
             <FileText size={48} className="text-[var(--accent)]" />
             Drop to share with Atlas
           </div>
         </div>
       )}
-      <div className="flex-1 overflow-y-auto px-6 lg:px-12 pt-6 pb-32" onScroll={handleScroll}>
-        <div ref={contentRef} className="h-full w-full">
-        {messages.length === 0 ? (
-          <EmptyState onSuggestionClick={handleSuggestionClick} />
-        ) : (
-          <div className="w-full max-w-4xl mx-auto flex flex-col gap-5">
-            <AnimatePresence mode="popLayout">
-              {messages.map((msg) => (
-                <ChatMessageBubble
-                  key={msg.id}
-                  message={msg}
-                  onApproveAction={handleApproveAction}
-                  onRejectAction={handleRejectAction}
-                  onApproveDraft={handleApproveDraft}
-                  onRejectDraft={handleRejectDraft}
-                  onRetryTool={handleRetryTool}
-                  userAvatar={userAvatar}
-                />
-              ))}
-            </AnimatePresence>
-            <div ref={messagesEndRef} />
-          </div>
-        )}
-        </div>
-      </div>
 
-      <div className="absolute bottom-0 left-0 right-0 px-6 lg:px-12 pb-8 pt-4 pointer-events-none flex flex-col items-center z-10">
-        {isAutoScrollPaused && (
-          <div className="mb-4 pointer-events-auto">
-            <button
-              onClick={() => {
-                setIsAutoScrollPaused(false);
-                messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-              }}
-              className="flex items-center gap-2 px-4 py-2 rounded-full bg-[var(--accent)] text-[var(--bg-primary)] text-[13px] font-medium shadow-lg hover:shadow-xl hover:scale-105 transition-all"
-            >
-              <ArrowDown size={16} /> New messages
-            </button>
+      {messages.length === 0 ? (
+        <div className="flex-1 flex flex-col justify-center items-center px-4 w-full max-w-3xl mx-auto gap-8 pb-12">
+          <EmptyState />
+          <div className="w-full">
+            <ErrorBoundary>
+              <ChatInput 
+                onSend={sendMessage} 
+                onStop={handleStop} 
+                disabled={status !== "idle"} 
+                isStreaming={status === "streaming"}
+                attachments={attachments}
+                onRemoveAttachment={(i) => setAttachments(prev => prev.filter((_, idx) => idx !== i))}
+              />
+            </ErrorBoundary>
           </div>
-        )}
-        <div className="w-full max-w-3xl mx-auto pointer-events-auto">
-          <ChatInput 
-            onSend={sendMessage} 
-            onStop={handleStop} 
-            disabled={status !== "idle"} 
-            isStreaming={status === "streaming"}
-            attachments={attachments}
-            onRemoveAttachment={(i) => setAttachments(prev => prev.filter((_, idx) => idx !== i))}
-          />
         </div>
-      </div>
+      ) : (
+        <>
+          <div className="flex-1 w-full overflow-y-auto scroll-smooth scrollbar-hide flex flex-col" onScroll={handleScroll}>
+            <div ref={contentRef} className="w-full flex-1 transition-all duration-500 pt-6 pb-6 px-4">
+              <div className="w-full max-w-4xl mx-auto flex flex-col gap-5">
+                <AnimatePresence mode="popLayout">
+                  {messages.map((msg) => (
+                    <ErrorBoundary key={msg.id}>
+                      <ChatMessageBubble
+                        message={msg}
+                        onApproveAction={handleApproveAction}
+                        onRejectAction={handleRejectAction}
+                        onApproveDraft={handleApproveDraft}
+                        onRejectDraft={handleRejectDraft}
+                        onRetryTool={handleRetryTool}
+                      />
+                    </ErrorBoundary>
+                  ))}
+                </AnimatePresence>
+                <div ref={messagesEndRef} />
+              </div>
+            </div>
+          </div>
+
+          <div className="relative w-full flex flex-col items-center px-4 pb-6 pt-2 bg-gradient-to-t from-[var(--bg-primary)] via-[var(--bg-primary)]/90 to-transparent">
+            {isAutoScrollPaused && (
+              <div className="absolute -top-12 left-1/2 -translate-x-1/2 z-10">
+                <button
+                  onClick={() => {
+                    setIsAutoScrollPaused(false);
+                    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+                  }}
+                  className="flex items-center gap-2 px-4 py-2 rounded-full bg-[var(--accent)] text-[var(--bg-primary)] text-[13px] font-medium hover:scale-105 transition-all shadow-lg"
+                >
+                  <ArrowDown size={16} /> New messages
+                </button>
+              </div>
+            )}
+            <div className="w-full max-w-3xl mx-auto">
+              <ErrorBoundary>
+                <ChatInput 
+                  onSend={sendMessage} 
+                  onStop={handleStop} 
+                  disabled={status !== "idle"} 
+                  isStreaming={status === "streaming"}
+                  attachments={attachments}
+                  onRemoveAttachment={(i) => setAttachments(prev => prev.filter((_, idx) => idx !== i))}
+                />
+              </ErrorBoundary>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -1425,40 +1551,30 @@ function ChatPageInner() {
 
 // ── Empty State ─────────────────────────────────────────────────────────────
 
-function EmptyState({ onSuggestionClick }: { onSuggestionClick: (suggestion: string) => void }) {
+function EmptyState() {
+  const user = useAuthStore((state) => state.user);
+
+  const firstName = user?.full_name
+    ? user.full_name.trim().split(" ")[0]
+    : user?.email
+      ? user.email.split("@")[0]
+      : "";
+
+  const greeting = firstName
+    ? `Hi ${firstName}, how can I help you today?`
+    : "Hi, how can I help you today?";
+
   return (
     <motion.div
-      className="flex flex-col items-center justify-center h-full text-center px-4"
+      className="flex flex-col items-center justify-center text-center px-4 w-full"
       initial={{ opacity: 0, y: 16 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ type: "spring", stiffness: 300, damping: 30 }}
     >
-      <div className="w-16 h-16 rounded-2xl bg-white flex items-center justify-center mb-5">
-        <img src="/logo.png" alt="Atlas" className="w-9 h-9" />
-      </div>
-      <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-2">Atlas AI</h2>
-      <p className="text-sm text-[var(--text-secondary)] max-w-xs mx-auto mb-6">
-        Ask me anything about your emails, calendar, pull requests, documents, and more.
-      </p>
-      <div className="flex flex-wrap justify-center gap-2.5 w-full max-w-md mx-auto">
-        {[
-          "Summarize today's emails",
-          "Open PRs that need review",
-          "What meetings do I have tomorrow?",
-          "Find docs about onboarding",
-        ].map((suggestion) => (
-          <motion.button
-            key={suggestion}
-            onClick={() => onSuggestionClick(suggestion)}
-            whileHover={{ scale: 1.03, y: -1 }}
-            whileTap={{ scale: 0.97 }}
-            className="px-4 py-2 rounded-2xl text-[13px] font-medium text-[var(--text-secondary)] border border-white/[0.06] hover:border-white/[0.15] hover:text-[var(--text-primary)] hover:shadow-[0_4px_12px_rgba(0,0,0,0.2)] transition-all duration-200 cursor-pointer"
-            style={{ background: "rgba(255,255,255,0.03)", backdropFilter: "blur(8px)" }}
-          >
-            {suggestion}
-          </motion.button>
-        ))}
-      </div>
+      <h1 className="text-2xl md:text-3xl font-semibold text-[var(--text-primary)] tracking-tight">
+        {greeting}
+      </h1>
     </motion.div>
   );
 }
+

@@ -39,10 +39,12 @@ export interface WorkflowState {
   intent: Intent;
   context: any[];
   toolCalls: Array<{
+    id?: string;
     server: string;
     tool: string;
     params: Record<string, unknown>;
     result?: unknown;
+    error?: string;
   }>;
   response: string;
   requiresApproval: boolean;
@@ -63,6 +65,7 @@ export interface PendingApproval {
   conversationId: string;
   state: WorkflowState;
   resolve: (approved: boolean) => void;
+  createdAt: number;
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────────
@@ -121,6 +124,9 @@ const TOOL_ROUTING: Record<string, { server: string; tool: string }[]> = {
   email: [
     { server: "google_workspace", tool: "search_emails" },
   ],
+  emails: [
+    { server: "google_workspace", tool: "search_emails" },
+  ],
   inbox: [
     { server: "google_workspace", tool: "search_emails" },
   ],
@@ -138,7 +144,6 @@ const TOOL_ROUTING: Record<string, { server: string; tool: string }[]> = {
   ],
   schedule: [
     { server: "google_workspace", tool: "list_calendar" },
-    { server: "google_workspace", tool: "create_event" },
   ],
   event: [
     { server: "google_workspace", tool: "list_calendar" },
@@ -180,6 +185,8 @@ const TOOL_ROUTING: Record<string, { server: string; tool: string }[]> = {
     { server: "slack", tool: "read_messages" },
   ],
   message: [
+    { server: "slack", tool: "read_messages" },
+    { server: "slack", tool: "search_messages" },
     { server: "slack", tool: "post_message" },
     { server: "slack", tool: "send_message" },
   ],
@@ -305,6 +312,9 @@ const STANDALONE_RESPONSE_KEYWORDS = new Set([
   "nevermind", "never mind", "skip", "done", "thanks", "thank you",
 ]);
 
+// ── Approval TTL ───────────────────────────────────────────────────────────────
+export const APPROVAL_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
 // ── ISO-8601 date regex ────────────────────────────────────────────────────────
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/;
 const ISO_DATE_LOOSE_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
@@ -355,9 +365,35 @@ export class Orchestrator {
   private mcpManager: MCPServerManager;
   private pendingApprovals: Map<string, PendingApproval> = new Map();
   private activeStreams: Map<string, AbortController> = new Map();
+  private approvalCleanupInterval: NodeJS.Timeout | null = null;
 
   constructor(mcpManager: MCPServerManager) {
     this.mcpManager = mcpManager;
+    // Evict stale pending approvals every 60 seconds to prevent memory leaks
+    // and zombie approval cards that the user will never see again.
+    this.approvalCleanupInterval = setInterval(() => {
+      const now = Date.now();
+      for (const [id, pending] of this.pendingApprovals) {
+        if (now - pending.createdAt > APPROVAL_TTL_MS) {
+          console.warn(`[Orchestrator] Auto-rejecting stale approval ${id} (TTL exceeded)`);
+          try { pending.resolve(false); } catch {}
+          this.pendingApprovals.delete(id);
+        }
+      }
+    }, 60_000);
+  }
+
+  /** Release resources — call on app shutdown. */
+  destroy(): void {
+    if (this.approvalCleanupInterval) {
+      clearInterval(this.approvalCleanupInterval);
+      this.approvalCleanupInterval = null;
+    }
+    // Auto-reject all remaining pending approvals
+    for (const [id, pending] of this.pendingApprovals) {
+      try { pending.resolve(false); } catch {}
+      this.pendingApprovals.delete(id);
+    }
   }
 
   private safeSend(mainWindow: BrowserWindow, channel: string, ...args: any[]): void {
@@ -381,8 +417,10 @@ export class Orchestrator {
     initDB();
     initRAGStore();
 
-    if (prompt.length > 2000) {
-      prompt = prompt.substring(0, 2000);
+    // Limit prompt to ~500 tokens (whitespace approximation)
+    const promptTokens = prompt.split(/\s+/);
+    if (promptTokens.length > 500) {
+      prompt = promptTokens.slice(0, 500).join(" ");
     }
 
     if (!conversationId) {
@@ -492,7 +530,7 @@ export class Orchestrator {
           const clarificationMsg = `I need a bit more info before I can do that: ${error.message}`;
           combinedResponse += (combinedResponse ? "\n\n" : "") + clarificationMsg;
           isCancelled = true;
-          break;
+          continue;
         }
 
         const errorMsg = error instanceof Error ? error.message : "Unknown error";
@@ -501,7 +539,7 @@ export class Orchestrator {
 
         const errorResponse = `I encountered an error while processing your request: ${errorMsg}`;
         combinedResponse += (combinedResponse ? "\n\n" : "") + errorResponse;
-        break;
+        continue;
       }
     }
 
@@ -556,61 +594,73 @@ export class Orchestrator {
       return;
     }
 
-    for (const tool of toolsToCall) {
-      this.safeSend(mainWindow, "workflow-tool-executing", {
-        server: tool.server,
-        tool: tool.tool,
-        params: tool.params,
-      });
+    // Anthropic Workflow: Parallelization (Sectioning)
+    await Promise.all(
+      toolsToCall.map(async (tool) => {
+        this.safeSend(mainWindow, "workflow-tool-executing", {
+          id: tool.id,
+          server: tool.server,
+          tool: tool.tool,
+          params: tool.params,
+        });
 
-      try {
-        const result = await this.mcpManager.callTool(
-          tool.server,
-          tool.tool,
-          tool.params as Record<string, any>
-        );
+        try {
+          const result = await this.mcpManager.callTool(
+            tool.server,
+            tool.tool,
+            tool.params as Record<string, any>
+          );
 
-        // Check if the result is an error response from the connector
-        if (result && typeof result === 'object' && result.error) {
-          console.warn(`[Orchestrator] Tool returned error: ${tool.server}/${tool.tool}: ${result.error}`);
+          // Check if the result is an error response from the connector or an MCP isError
+          const isMcpError = result && typeof result === "object" && result.isError === true;
+          if (result && typeof result === "object" && (result.error || isMcpError)) {
+            const errorMsg = result.error || (Array.isArray(result.content) ? result.content.map((c: any) => c.text).join('\n') : "Tool execution failed");
+            console.warn(`[Orchestrator] Tool returned error: ${tool.server}/${tool.tool}: ${errorMsg}`);
+            state.context.push({
+              type: "tool_error",
+              server: tool.server,
+              tool: tool.tool,
+              error: errorMsg,
+            });
+            tool.result = { error: errorMsg };
+            tool.error = errorMsg;
+            state.toolCalls.push(tool);
+          } else {
+            tool.result = result;
+            state.toolCalls.push(tool);
+
+            saveToolExecution(
+              state.conversationId,
+              tool.server,
+              tool.tool,
+              tool.params,
+              result
+            );
+
+            state.context.push({
+              type: "tool_result",
+              server: tool.server,
+              tool: tool.tool,
+              result,
+            });
+          }
+        } catch (error) {
+          const errorMsg = error instanceof Error ? error.message : "Tool call failed";
+          console.warn(
+            `[Orchestrator] Tool call failed: ${tool.server}/${tool.tool}: ${errorMsg}`
+          );
           state.context.push({
             type: "tool_error",
             server: tool.server,
             tool: tool.tool,
-            error: result.error,
+            error: errorMsg,
           });
-        } else {
-          tool.result = result;
+          tool.result = { error: errorMsg };
+          tool.error = errorMsg;
           state.toolCalls.push(tool);
-
-          saveToolExecution(
-            state.conversationId,
-            tool.server,
-            tool.tool,
-            tool.params,
-            result
-          );
-
-          state.context.push({
-            type: "tool_result",
-            server: tool.server,
-            tool: tool.tool,
-            result,
-          });
         }
-      } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : "Tool call failed";
-        console.warn(
-          `[Orchestrator] Tool call failed: ${tool.server}/${tool.tool}: ${errorMsg}`
-        );
-        state.context.push({
-          type: "tool_error",
-          server: tool.server,
-          tool: tool.tool,
-          error: errorMsg,
-        });
-      }
-    }
+      })
+    );
   }
 
   private async actionNode(
@@ -651,9 +701,12 @@ export class Orchestrator {
       // Issue #1: Reuse buildGmailQuery to target the person mentioned in the user's input
       const emailQuery = this.buildGmailQuery(state.input, {});
       try {
-        this.safeSend(mainWindow, "workflow-tool-executing", { server: "google_workspace", tool: "search_emails" });
-        // Use maxResults=3 to increase chances of finding the right email
+        const prefetchId = randomUUID();
+        this.safeSend(mainWindow, "workflow-tool-executing", { id: prefetchId, server: "google_workspace", tool: "search_emails" });
         const emails = await this.mcpManager.callTool("google_workspace", "search_emails", { query: emailQuery, maxResults: 3 });
+        
+        const toolCall = { id: prefetchId, server: "google_workspace", tool: "search_emails", params: { query: emailQuery, maxResults: 3 }, result: emails };
+        state.toolCalls.push(toolCall as any);
         if (emails && !emails.error && Array.isArray(emails) && emails.length > 0) {
           state.context.push({ type: "tool_result", server: "google_workspace", tool: "search_emails", result: emails });
         }
@@ -663,8 +716,12 @@ export class Orchestrator {
     // Merge/close PR — fetch the PR details
     if (lower.includes("merge") || (lower.includes("close") && lower.includes("pr"))) {
       try {
-        this.safeSend(mainWindow, "workflow-tool-executing", { server: "github", tool: "list_prs" });
+        const prefetchId = randomUUID();
+        this.safeSend(mainWindow, "workflow-tool-executing", { id: prefetchId, server: "github", tool: "list_prs" });
         const prs = await this.mcpManager.callTool("github", "list_prs", { state: "open" });
+        
+        const toolCall = { id: prefetchId, server: "github", tool: "list_prs", params: { state: "open" }, result: prs };
+        state.toolCalls.push(toolCall as any);
         if (prs && !prs.error) {
           state.context.push({ type: "tool_result", server: "github", tool: "list_prs", result: prs });
         }
@@ -679,8 +736,12 @@ export class Orchestrator {
     const startsWithSlackVerb = /^(post|message)\b/.test(lower);
     if ((hasSlackSignal || startsWithSlackVerb) && !lower.includes("email") && !lower.includes("mail")) {
       try {
-        this.safeSend(mainWindow, "workflow-tool-executing", { server: "slack", tool: "read_messages" });
+        const prefetchId = randomUUID();
+        this.safeSend(mainWindow, "workflow-tool-executing", { id: prefetchId, server: "slack", tool: "list_channels" });
         const channels = await this.mcpManager.callTool("slack", "list_channels", {});
+        
+        const toolCall = { id: prefetchId, server: "slack", tool: "list_channels", params: {}, result: channels };
+        state.toolCalls.push(toolCall as any);
         if (channels && !channels.error) {
           state.context.push({ type: "tool_result", server: "slack", tool: "list_channels", result: channels });
         }
@@ -710,12 +771,35 @@ export class Orchestrator {
     } catch(e) {}
 
     const abortController = new AbortController();
+    const existing = this.activeStreams.get(state.conversationId);
+    if (existing) existing.abort();
     this.activeStreams.set(state.conversationId, abortController);
 
-    let fields: Record<string, string>;
+    let fields: Record<string, string> = {};
     try {
-      // Generate draft content with Ollama
-      fields = await this.generateDraft(actionType, state.input, state.context, toolSchemaStr, abortController.signal);
+      // Anthropic Workflow: Evaluator-Optimizer
+      let evaluationPass = false;
+      let attempts = 0;
+      let evalContext = "";
+
+      while (!evaluationPass && attempts < 2) {
+        this.safeSend(mainWindow, "workflow-stream", {
+          conversationId: state.conversationId,
+          role: "assistant",
+          content: attempts === 0 ? "\n*Drafting action...*" : "\n*Self-correcting draft...*"
+        });
+
+        fields = await this.generateDraft(actionType, state.input, state.context, toolSchemaStr, evalContext, abortController.signal);
+        
+        // Evaluate draft
+        const evalResult = await this.evaluateDraft(actionType, fields, state.input, toolSchemaStr, abortController.signal);
+        if (evalResult.valid) {
+          evaluationPass = true;
+        } else {
+          evalContext += `\nError in previous draft: ${evalResult.feedback}. Please fix this.`;
+          attempts++;
+        }
+      }
       
       // Check for placeholders in required fields
       for (const [key, value] of Object.entries(fields)) {
@@ -775,7 +859,7 @@ export class Orchestrator {
       tool: pendingTool.tool,
     });
 
-    // DraftCard in UI shows all the info — no need to stream text
+    // DraftCard in the UI shows all the info — no need to stream text
     state.response = "";
   }
 
@@ -787,9 +871,14 @@ export class Orchestrator {
     userInput: string,
     context: any[],
     toolSchemaStr: string,
+    evalContext?: string,
     abortSignal?: AbortSignal
   ): Promise<Record<string, string>> {
     const draftPrompt = this.buildDraftPrompt(actionType, userInput, context, toolSchemaStr);
+
+    if (evalContext) {
+      draftPrompt.user += `\n\nEVALUATOR FEEDBACK:\n${evalContext}`;
+    }
 
     const messages = [
       { role: "system" as const, content: draftPrompt.system },
@@ -814,17 +903,56 @@ export class Orchestrator {
     return this.getFallbackDraftFields(actionType, userInput);
   }
 
+  /**
+   * Evaluate a generated draft against the tool schema and user input.
+   */
+  private async evaluateDraft(
+    actionType: string,
+    draftFields: Record<string, string>,
+    userInput: string,
+    toolSchemaStr: string,
+    abortSignal?: AbortSignal
+  ): Promise<{ valid: boolean; feedback: string }> {
+    if (!toolSchemaStr) return { valid: true, feedback: "" };
+
+    const messages = [
+      { role: "system" as const, content: `You are an evaluator checking a generated JSON draft against a tool schema.
+The user requested: "${userInput}"
+The tool schema is:
+${toolSchemaStr}
+
+The generated draft fields are:
+${JSON.stringify(draftFields, null, 2)}
+
+Does the draft correctly and completely satisfy the user's intent without hallucinating arguments? Is it missing any required parameters from the schema?
+Output JSON only: {"valid": boolean, "feedback": "if invalid, explain why and what to fix"}` }
+    ];
+
+    let fullResponse = "";
+    try {
+      for await (const token of streamChat(messages, undefined, abortSignal)) {
+        fullResponse += token;
+      }
+      const result = repairAndParseJson(fullResponse);
+      return { valid: result.valid === true, feedback: result.feedback || "" };
+    } catch {
+      return { valid: true, feedback: "" }; // Fallback to passing
+    }
+  }
+
   private buildDraftPrompt(
     actionType: string,
     userInput: string,
     context: any[],
     toolSchemaStr: string
   ): { system: string; user: string } {
-    const contextStr = context
+    const rawContextStr = context
       .filter((c) => c.type === "classification" || c.type === "tool_result")
       .map((c) => JSON.stringify(humanizeDates(c.params || c.result)))
-      .join("\n")
-      .slice(0, 2000);
+      .join("\n");
+
+    const contextTokens = rawContextStr.split(/\s+/);
+    const contextStr = contextTokens.length > 500 ? contextTokens.slice(0, 500).join(" ") : rawContextStr;
 
     const today = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
     const nowTime = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
@@ -927,7 +1055,7 @@ Rules:
 
       default:
         basePrompt = {
-          system: `You interpret action requests. Extract all relevant details from the user's message. Output ONLY a JSON object with the appropriate fields for a "${actionType}" action. No explanation, no markdown.`,
+          system: `You interpret action requests. CRITICAL: You MUST extract ALL relevant context from the user's message (descriptions, times, subjects, participants, repositories) and seamlessly inject them as arguments into the appropriate tool fields. Output ONLY a JSON object with the fields for a "${actionType}" action. No explanation, no markdown.`,
           user: `User request: "${userInput}"\nToday: ${today}\nContext: ${contextStr}`,
         };
         break;
@@ -1074,11 +1202,27 @@ Rules:
       const executionId = state.draft?.executionId ?? randomUUID();
       const pendingTool = state.toolCalls[state.toolCalls.length - 1];
 
+      // Automatically timeout approval after 10 minutes (600,000 ms)
+      const timeoutId = setTimeout(() => {
+        const p = this.pendingApprovals.get(executionId);
+        if (p) {
+          this.pendingApprovals.delete(executionId);
+          p.resolve(false);
+          console.warn(`[Orchestrator] Approval for ${executionId} timed out`);
+        }
+      }, 10 * 60 * 1000);
+
+      const resolveWithClear = (approved: boolean) => {
+        clearTimeout(timeoutId);
+        resolve(approved);
+      };
+
       const pending: PendingApproval = {
         executionId,
         conversationId: state.conversationId,
         state,
-        resolve,
+        resolve: resolveWithClear,
+        createdAt: Date.now(),
       };
 
       this.pendingApprovals.set(executionId, pending);
@@ -1100,6 +1244,7 @@ Rules:
       }
 
       this.safeSend(mainWindow, "workflow-tool-executing", {
+        id: tool.id,
         server: tool.server,
         tool: tool.tool,
         params: tool.params,
@@ -1123,11 +1268,15 @@ Rules:
           );
         }
 
-        // Check if the result indicates an error
-        if (result && typeof result === 'object' && result.error) {
-          console.error(`[Orchestrator] Execute error: ${tool.server}/${tool.tool}: ${result.error}`);
-          state.context.push({ type: "tool_error", server: tool.server, tool: tool.tool, error: result.error });
-          state.error = result.error;
+        // Check if the result indicates an error or MCP isError
+        const isMcpError = result && typeof result === 'object' && result.isError === true;
+        if (result && typeof result === 'object' && (result.error || isMcpError)) {
+          const errorMsg = result.error || (Array.isArray(result.content) ? result.content.map((c: any) => c.text).join('\n') : "Tool execution failed");
+          console.error(`[Orchestrator] Execute error: ${tool.server}/${tool.tool}: ${errorMsg}`);
+          state.context.push({ type: "tool_error", server: tool.server, tool: tool.tool, error: errorMsg });
+          state.error = errorMsg;
+          tool.result = { error: errorMsg };
+          tool.error = errorMsg;
         } else {
           tool.result = result;
           saveToolExecution(state.conversationId, tool.server, tool.tool, tool.params, result);
@@ -1144,6 +1293,8 @@ Rules:
           tool: tool.tool,
           error: errorMsg,
         });
+        tool.result = { error: errorMsg };
+        tool.error = errorMsg;
       }
     }
   }
@@ -1168,29 +1319,23 @@ Rules:
 
     let fullResponse = "";
     const abortController = new AbortController();
+    const existing = this.activeStreams.get(state.conversationId);
+    if (existing) existing.abort();
     this.activeStreams.set(state.conversationId, abortController);
 
     try {
-      let tokenBuffer: string[] = [];
-      let lastFlushTime = Date.now();
-
       for await (const token of streamChat(messages, undefined, abortController.signal)) {
         fullResponse += token;
-        tokenBuffer.push(token);
-
-        const now = Date.now();
-        if (now - lastFlushTime >= 16) {
-          this.safeSend(mainWindow, "workflow-stream", tokenBuffer.join(""));
-          tokenBuffer = [];
-          lastFlushTime = now;
-        }
-      }
-
-      if (tokenBuffer.length > 0) {
-        this.safeSend(mainWindow, "workflow-stream", tokenBuffer.join(""));
+        this.safeSend(mainWindow, "workflow-stream", token);
       }
 
       state.response = fullResponse;
+      
+      if (!state.response.trim()) {
+        console.warn("[Orchestrator] Ollama returned empty response, using fallback");
+        state.response = this.generateFallbackResponse(state);
+        this.safeSend(mainWindow, "workflow-stream", state.response);
+      }
     } catch (error: any) {
       if (error.name === 'AbortError' || abortController.signal.aborted) {
         throw error;
@@ -1227,12 +1372,13 @@ Rules:
   private resolveTools(
     state: WorkflowState,
     intentType: "search" | "action"
-  ): Array<{ server: string; tool: string; params: Record<string, unknown>; result?: unknown }> {
+  ): Array<{ id?: string; server: string; tool: string; params: Record<string, unknown>; result?: unknown }> {
     const input = state.input.toLowerCase();
     const classificationParams =
       state.context.find((c) => c.type === "classification")?.params || {};
 
     const tools: Array<{
+      id?: string;
       server: string;
       tool: string;
       params: Record<string, unknown>;
@@ -1241,7 +1387,8 @@ Rules:
 
     // Issue #5: Optimize keyword matching — split input into a word Set for O(1) single-word
     // lookups; only do substring search for multi-word keys.
-    const inputWords = new Set(input.split(/\s+/));
+    const cleanInput = input.replace(/[.,!?]/g, '');
+    const inputWords = new Set(cleanInput.split(/\s+/));
     // Separate single-word and multi-word keys for efficient matching
     const matchedKeywords: string[] = [];
 
@@ -1261,6 +1408,7 @@ Rules:
           }
 
           tools.push({
+            id: randomUUID(),
             server: route.server,
             tool: route.tool,
             params: this.buildToolParams(route.tool, state.input, classificationParams),
@@ -1403,7 +1551,8 @@ Rules:
             // Humanize ISO dates so LLM outputs natural phrasing
             const humanized = humanizeDates(c.result);
             const str = JSON.stringify(humanized);
-            return str.length > 3000 ? str.slice(0, 3000) + "..." : str;
+            const strTokens = str.split(/\s+/);
+            return strTokens.length > 750 ? strTokens.slice(0, 750).join(" ") + "..." : str;
           }
           return `Error fetching from ${c.server}: ${c.error}`;
         })
@@ -1888,6 +2037,13 @@ Rules:
       console.warn(`[Orchestrator] No pending approval found for: ${executionId}`);
       return false;
     }
+    // Check TTL expiry
+    if (Date.now() - pending.createdAt > APPROVAL_TTL_MS) {
+      console.warn(`[Orchestrator] Approval expired for: ${executionId}`);
+      this.pendingApprovals.delete(executionId);
+      pending.resolve(false);
+      return false;
+    }
     this.pendingApprovals.delete(executionId);
     pending.resolve(true);
     return true;
@@ -1897,6 +2053,13 @@ Rules:
     const pending = this.pendingApprovals.get(executionId);
     if (!pending) {
       console.warn(`[Orchestrator] No pending approval found for: ${executionId}`);
+      return false;
+    }
+    // Check TTL expiry
+    if (Date.now() - pending.createdAt > APPROVAL_TTL_MS) {
+      console.warn(`[Orchestrator] Approval expired for: ${executionId}`);
+      this.pendingApprovals.delete(executionId);
+      pending.resolve(false);
       return false;
     }
     this.pendingApprovals.delete(executionId);
@@ -1928,13 +2091,5 @@ Rules:
     }
 
     return pending;
-  }
-
-  abort(conversationId: string): void {
-    const controller = this.activeStreams.get(conversationId);
-    if (controller) {
-      controller.abort();
-      this.activeStreams.delete(conversationId);
-    }
   }
 }

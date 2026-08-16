@@ -28,6 +28,24 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel
+
+class SendOTPRequest(BaseModel):
+    email: str
+
+class SendOTPResponse(BaseModel):
+    message: str
+    dev_otp: str | None = None
+
+class VerifyOTPRequest(BaseModel):
+    email: str
+    otp: str
+
+class VerifyOTPResponse(BaseModel):
+    verified: bool
+
+class OAuthInitiateResponse(BaseModel):
+    auth_url: str
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -196,34 +214,36 @@ async def get_me(current_user: User = Depends(get_current_user)) -> UserResponse
 # ── Email OTP Verification ─────────────────────────────────────────────────
 
 
-@router.post("/send-otp", summary="Send OTP to email for verification")
-async def send_otp(payload: dict) -> dict:
+@router.post("/send-otp", response_model=SendOTPResponse, summary="Send OTP to email for verification")
+async def send_otp(payload: SendOTPRequest) -> SendOTPResponse:
     """Generate and send a one-time verification code to the provided email."""
     from app.services.email_service import send_otp_email
 
-    email = payload.get("email", "")
+    email = payload.email
     if not email or "@" not in email:
         raise HTTPException(status_code=422, detail="Valid email required")
     otp = await send_otp_email(email)
     # In dev mode (no Resend key), return OTP in response
     settings = get_settings()
     response: dict = {"message": "OTP sent to your email"}
-    if not settings.RESEND_API_KEY:
-        response["dev_otp"] = otp  # Only in dev mode
-    return response
+    # Only return the raw OTP in development with no email service configured.
+    # Never expose dev_otp in staging or production — even without a Resend key.
+    if not settings.RESEND_API_KEY and settings.APP_ENV == "development":
+        response["dev_otp"] = otp  # Only in local dev mode
+    return SendOTPResponse(**response)
 
 
-@router.post("/verify-otp", summary="Verify OTP code")
-async def verify_otp_endpoint(payload: dict) -> dict:
+@router.post("/verify-otp", response_model=VerifyOTPResponse, summary="Verify OTP code")
+async def verify_otp_endpoint(payload: VerifyOTPRequest) -> VerifyOTPResponse:
     """Verify a one-time code previously sent to an email address."""
     from app.services.email_service import verify_otp
 
-    email = payload.get("email", "")
-    otp = payload.get("otp", "")
+    email = payload.email
+    otp = payload.otp
     if not email or not otp:
         raise HTTPException(status_code=422, detail="Email and OTP required")
     if verify_otp(email, otp):
-        return {"verified": True}
+        return VerifyOTPResponse(verified=True)
     raise HTTPException(status_code=400, detail="Invalid or expired verification code")
 
 
@@ -234,9 +254,16 @@ async def verify_otp_endpoint(payload: dict) -> dict:
 async def google_login_initiate() -> RedirectResponse:
     """Redirect the browser to Google OAuth for user login."""
     from urllib.parse import urlencode
+    import secrets
+    from app.infrastructure.redis_client import redis_client
 
     settings = get_settings()
     redirect_uri = settings.GOOGLE_REDIRECT_URI
+
+    nonce = secrets.token_urlsafe(32)
+    state_val = f"login_flow:{nonce}"
+    if redis_client:
+        await redis_client.set(f"oauth_state:{nonce}", "1", ex=600)
 
     params = {
         "client_id": settings.GOOGLE_CLIENT_ID,
@@ -244,17 +271,17 @@ async def google_login_initiate() -> RedirectResponse:
         "response_type": "code",
         "scope": "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
         "access_type": "offline",
-        "state": "login_flow",
+        "state": state_val,
         "prompt": "consent",
     }
     auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
     return RedirectResponse(auth_url)
 
 
-@router.get("/oauth/google/initiate", summary="Initiate Google OAuth flow")
+@router.get("/oauth/google/initiate", response_model=OAuthInitiateResponse, summary="Initiate Google OAuth flow")
 async def google_oauth_initiate(
     current_user: User = Depends(get_current_user),
-) -> dict:
+) -> OAuthInitiateResponse:
     """Return a Google OAuth authorization URL for the authenticated user."""
     from google_auth_oauthlib.flow import Flow
 
@@ -287,13 +314,13 @@ async def google_oauth_initiate(
         code_challenge=None,
         code_challenge_method=None,
     )
-    return {"auth_url": auth_url}
+    return OAuthInitiateResponse(auth_url=auth_url)
 
 
-@router.get("/oauth/github/initiate", summary="Initiate GitHub OAuth flow")
+@router.get("/oauth/github/initiate", response_model=OAuthInitiateResponse, summary="Initiate GitHub OAuth flow")
 async def github_oauth_initiate(
     current_user: User = Depends(get_current_user),
-) -> dict:
+) -> OAuthInitiateResponse:
     """Return a GitHub OAuth authorization URL for the authenticated user."""
     settings = get_settings()
 
@@ -309,7 +336,7 @@ async def github_oauth_initiate(
         f"&state={state_token}"
         f"&scope=repo,user:email"
     )
-    return {"auth_url": auth_url}
+    return OAuthInitiateResponse(auth_url=auth_url)
 
 
 # ── OAuth Callback Endpoints ──────────────────────────────────────────────────
@@ -350,8 +377,17 @@ async def google_oauth_callback(
             status_code=302,
         )
 
-    # ── Login Flow (state == "login_flow") ─────────────────────────────────
-    if state == "login_flow":
+    # ── Login Flow (state starts with login_flow) ─────────────────────────────────
+    if state and state.startswith("login_flow"):
+        nonce = state.split(":", 1)[1] if ":" in state else None
+        from app.infrastructure.redis_client import redis_client
+        if redis_client and nonce:
+            valid = await redis_client.getdel(f"oauth_state:{nonce}")
+            if not valid:
+                return RedirectResponse("http://localhost:19876/oauth-callback?error=invalid_state", status_code=302)
+        elif not nonce:
+            return RedirectResponse("http://localhost:19876/oauth-callback?error=invalid_state", status_code=302)
+
         settings = get_settings()
         try:
             async with httpx.AsyncClient() as client:
@@ -414,8 +450,9 @@ async def google_oauth_callback(
                 status_code=302,
             )
         except Exception:
-            import traceback
-            traceback.print_exc()
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.exception("OAuth error during login callback")
             return RedirectResponse("http://localhost:19876/oauth-callback?error=server_error", status_code=302)
 
     # ── Connector Flow (state is a JWT token) ──────────────────────────────
@@ -450,21 +487,29 @@ async def google_oauth_callback(
             status_code=302,
         )
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.exception("OAuth error during Google connector callback")
         return RedirectResponse(
-            f"http://localhost:3000/settings?error=google_auth_failed:{type(e).__name__}",
+            "http://localhost:3000/settings?error=google_auth_failed",
             status_code=302,
         )
 
 
 @router.get("/oauth/github/callback", summary="GitHub OAuth callback")
 async def github_oauth_callback(
-    code: str,
+    code: str | None = None,
     state: str | None = None,
+    error: str | None = None,
     session: AsyncSession = Depends(get_db),
 ) -> RedirectResponse:
     """Handle GitHub OAuth redirect. Exchange code for tokens and activate connector."""
+    if error or not code:
+        return RedirectResponse(
+            "http://localhost:3000/settings?error=github_auth_failed",
+            status_code=302,
+        )
+
     if state is None:
         return RedirectResponse(
             "http://localhost:3000/settings?error=github_auth_failed",
@@ -494,10 +539,11 @@ async def github_oauth_callback(
             status_code=302,
         )
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.exception("OAuth error during GitHub callback")
         return RedirectResponse(
-            f"http://localhost:3000/settings?error=github_auth_failed:{type(e).__name__}",
+            "http://localhost:3000/settings?error=github_auth_failed",
             status_code=302,
         )
 
@@ -505,10 +551,10 @@ async def github_oauth_callback(
 
 # ── Slack OAuth ───────────────────────────────────────────────────────────────
 
-@router.get("/oauth/slack/initiate", summary="Initiate Slack OAuth flow")
+@router.get("/oauth/slack/initiate", response_model=OAuthInitiateResponse, summary="Initiate Slack OAuth flow")
 async def slack_oauth_initiate(
     current_user: User = Depends(get_current_user),
-) -> dict:
+) -> OAuthInitiateResponse:
     settings = get_settings()
     if not settings.SLACK_CLIENT_ID:
         raise HTTPException(
@@ -527,15 +573,18 @@ async def slack_oauth_initiate(
         f"&redirect_uri={settings.SLACK_REDIRECT_URI}"
         f"&state={state_token}"
     )
-    return {"auth_url": auth_url}
+    return OAuthInitiateResponse(auth_url=auth_url)
 
 
 @router.get("/oauth/slack/callback", summary="Slack OAuth callback")
 async def slack_oauth_callback(
-    code: str,
+    code: str | None = None,
     state: str | None = None,
+    error: str | None = None,
     session: AsyncSession = Depends(get_db),
 ) -> RedirectResponse:
+    if error or not code:
+        return RedirectResponse("http://localhost:3000/settings?error=slack_auth_failed", status_code=302)
     if state is None:
         return RedirectResponse("http://localhost:3000/settings?error=slack_auth_failed", status_code=302)
     try:
@@ -594,17 +643,18 @@ async def slack_oauth_callback(
 
         return RedirectResponse("http://localhost:3000/settings?connected=slack", status_code=302)
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return RedirectResponse(f"http://localhost:3000/settings?error=slack_auth_failed:{type(e).__name__}", status_code=302)
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.exception("OAuth error during Slack callback")
+        return RedirectResponse("http://localhost:3000/settings?error=slack_auth_failed", status_code=302)
 
 
 # ── Notion OAuth ──────────────────────────────────────────────────────────────
 
-@router.get("/oauth/notion/initiate", summary="Initiate Notion OAuth flow")
+@router.get("/oauth/notion/initiate", response_model=OAuthInitiateResponse, summary="Initiate Notion OAuth flow")
 async def notion_oauth_initiate(
     current_user: User = Depends(get_current_user),
-) -> dict:
+) -> OAuthInitiateResponse:
     settings = get_settings()
     if not settings.NOTION_CLIENT_ID:
         raise HTTPException(
@@ -624,15 +674,18 @@ async def notion_oauth_initiate(
         f"&owner=user"
         f"&state={state_token}"
     )
-    return {"auth_url": auth_url}
+    return OAuthInitiateResponse(auth_url=auth_url)
 
 
 @router.get("/oauth/notion/callback", summary="Notion OAuth callback")
 async def notion_oauth_callback(
-    code: str,
+    code: str | None = None,
     state: str | None = None,
+    error: str | None = None,
     session: AsyncSession = Depends(get_db),
 ) -> RedirectResponse:
+    if error or not code:
+        return RedirectResponse("http://localhost:3000/settings?error=notion_auth_failed", status_code=302)
     if state is None:
         return RedirectResponse("http://localhost:3000/settings?error=notion_auth_failed", status_code=302)
     try:
@@ -692,6 +745,7 @@ async def notion_oauth_callback(
 
         return RedirectResponse("http://localhost:3000/settings?connected=notion", status_code=302)
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return RedirectResponse(f"http://localhost:3000/settings?error=notion_auth_failed:{type(e).__name__}", status_code=302)
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.exception("OAuth error during Notion callback")
+        return RedirectResponse("http://localhost:3000/settings?error=notion_auth_failed", status_code=302)

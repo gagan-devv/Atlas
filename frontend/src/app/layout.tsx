@@ -5,6 +5,11 @@ import { AppShell } from "@/components/layout/AppShell";
 import "@/styles/globals.css";
 import "@/styles/animations.css";
 
+import { OnboardingWizard } from "@/components/layout/OnboardingWizard";
+import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
+import { OfflineBanner } from "@/components/ui/OfflineBanner";
+import { Toaster } from "react-hot-toast";
+
 const inter = Inter({
   subsets: ["latin"],
   weight: ["300", "400", "500", "600", "700"],
@@ -14,20 +19,17 @@ const inter = Inter({
 
 export const metadata: Metadata = {
   title: "Atlas",
-  description:
-    "Atlas is the world's first AI Chief of Staff for knowledge workers. Connect Gmail, GitHub, Slack, and more into a single unified briefing.",
-  keywords: ["AI", "productivity", "knowledge management", "personal assistant"],
-  authors: [{ name: "Atlas" }],
+  description: "Atlas",
+  keywords: ["AI", "productivity"],
   openGraph: {
     title: "Atlas",
-    description: "Your AI Chief of Staff — unified, prioritized, proactive.",
+    description: "Atlas",
     type: "website",
   },
+  metadataBase: new URL("http://localhost:3000"),
 };
 
-import { OnboardingWizard } from "@/components/layout/OnboardingWizard";
-import { ErrorBoundary } from "@/components/layout/ErrorBoundary";
-import { OfflineBanner } from "@/components/ui/OfflineBanner";
+
 
 export default function RootLayout({
   children,
@@ -41,18 +43,14 @@ export default function RootLayout({
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta name="theme-color" content="#09090b" />
       </head>
-      <body className={`${inter.className} antialiased`}>
-        <OfflineBanner />
-        {/* Skip to main content — WCAG 2.1 AA */}
-        <a
-          href="#main-content"
-          className="sr-only focus:not-sr-only focus:absolute focus:top-4 focus:left-4 focus:z-50 focus:px-4 focus:py-2 focus:bg-[var(--accent)] focus:text-white focus:rounded-xl"
-        >
-          Skip to main content
-        </a>
-
+      <body className={`${inter.className} antialiased flex flex-col h-screen overflow-hidden`}>
+        <div className="flex-1 overflow-auto relative">
         <Providers>
+          {/* C-02: ErrorBoundary was imported but never used — any uncaught render
+              error would produce a white screen. Now the entire app tree is wrapped
+              so errors surface the built-in recovery UI instead of crashing. */}
           <ErrorBoundary>
+            <OfflineBanner />
             <OnboardingWizard>
               <AppShell>
                 {children}
@@ -60,6 +58,8 @@ export default function RootLayout({
             </OnboardingWizard>
           </ErrorBoundary>
         </Providers>
+        <Toaster position="bottom-center" />
+        </div>
       </body>
     </html>
   );

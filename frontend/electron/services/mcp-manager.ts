@@ -71,8 +71,9 @@ function nextId(): number { return ++requestId; }
 
 export class MCPServerManager {
   private servers: Map<string, MCPServer> = new Map();
-  private pendingRequests: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timeout: NodeJS.Timeout }> = new Map();
+  private pendingRequests: Map<number, { serverName: string; resolve: (v: any) => void; reject: (e: Error) => void; timeout: NodeJS.Timeout }> = new Map();
   private buffers: Map<string, string> = new Map();
+  private heartbeatInterval: NodeJS.Timeout | null = null;
 
   // Direct API connectors for services without MCP servers
   private gmailConnector = new GmailConnector();
@@ -102,8 +103,8 @@ export class MCPServerManager {
       env: {},
       getEnv: () => {
         const creds = getToken('slack') as Record<string, string> | null;
-        if (!creds?.bot_token) return null;
-        return { SLACK_BOT_TOKEN: creds.bot_token };
+        if (!creds?.bot_token || !creds?.team_id) return null;
+        return { SLACK_BOT_TOKEN: creds.bot_token, SLACK_TEAM_ID: creds.team_id };
       },
     });
 
@@ -131,7 +132,7 @@ export class MCPServerManager {
     });
 
     // Keep-Alive heartbeat for MCP subprocesses
-    setInterval(() => {
+    this.heartbeatInterval = setInterval(() => {
       for (const [name, server] of this.servers) {
         if (server.status === 'running' && (name === 'github' || name === 'slack')) {
           this.sendRequest(name, 'tools/list').catch(() => {});
@@ -160,14 +161,15 @@ export class MCPServerManager {
     }
 
     if (server.status === 'running' && server.process) return true;
+    if (server.status === 'starting') return false;
 
     const env = server.config.getEnv();
     if (!env) {
       if (name === 'filesystem') {
-        console.warn(`[MCP Manager] Cannot start ${name} - no folders configured`);
+        console.info(`[MCP Manager] Cannot start ${name} - no folders configured`);
         server.lastError = 'Local Files connector has no folders configured. Add folder paths in Settings > Integrations > Local Files.';
       } else {
-        console.warn(`[MCP Manager] Cannot start ${name} - no credentials configured`);
+        console.info(`[MCP Manager] Cannot start ${name} - no credentials configured`);
         server.lastError = `No credentials configured for ${name}. Check Settings > Integrations.`;
       }
       return false;
@@ -185,8 +187,8 @@ export class MCPServerManager {
         proc = spawn(server.config.command, args, {
           env: { ...process.env, ...env },
           stdio: ['pipe', 'pipe', 'pipe'],
-          shell: true,
           windowsHide: true,
+          shell: false,
         });
       } catch (spawnErr: any) {
         throw new Error(`Failed to spawn process: ${spawnErr.message}`);
@@ -230,7 +232,7 @@ export class MCPServerManager {
 
       proc.stderr?.on('data', (data: Buffer) => {
         try {
-          console.error(`[MCP ${name}] stderr:`, data.toString().trim());
+          console.error(`[MCP:${name}:stderr] ${data.toString().trim()}`);
         } catch (err: any) {
           console.error(`[MCP ${name}] stderr data handling error:`, err.message);
         }
@@ -248,6 +250,26 @@ export class MCPServerManager {
         console.log(`[MCP ${name}] Process exited with code ${code}`);
         server.status = 'stopped';
         server.process = null;
+        this.buffers.delete(name);
+        for (const [id, req] of this.pendingRequests.entries()) {
+          if (req.serverName === name) {
+            clearTimeout(req.timeout);
+            req.reject(new Error(`MCP server '${name}' exited unexpectedly`));
+            this.pendingRequests.delete(id);
+          }
+        }
+
+        // Auto-restart with exponential backoff (max 5 restarts)
+        if (server.restartCount < 5) {
+          const backoffMs = Math.min(1000 * Math.pow(2, server.restartCount), 60000);
+          server.restartCount++;
+          console.log(`[MCP ${name}] Scheduling restart #${server.restartCount} in ${backoffMs}ms`);
+          setTimeout(() => this.startServer(name), backoffMs);
+        } else {
+          console.error(`[MCP ${name}] Max restarts (5) exceeded, giving up`);
+          server.status = 'error';
+          server.lastError = `Server crashed ${server.restartCount} times, not restarting`;
+        }
       });
 
       proc.on('error', (err: Error) => {
@@ -255,6 +277,14 @@ export class MCPServerManager {
         server.status = 'error';
         server.lastError = err.message;
         server.process = null;
+        this.buffers.delete(name);
+        for (const [id, req] of this.pendingRequests.entries()) {
+          if (req.serverName === name) {
+            clearTimeout(req.timeout);
+            req.reject(new Error(`MCP server '${name}' exited unexpectedly`));
+            this.pendingRequests.delete(id);
+          }
+        }
       });
 
       // Adaptive startup: poll for readiness with retries instead of blind sleep
@@ -302,6 +332,17 @@ export class MCPServerManager {
       console.error(`[MCP Manager] Failed to start ${name}:`, err.message);
       server.status = 'error';
       server.lastError = err.message;
+      if (server.process) {
+        try {
+          if (process.platform === 'win32') {
+            const { execSync } = require('child_process');
+            execSync(`taskkill /pid ${server.process.pid} /T /F`);
+          } else {
+            server.process.kill();
+          }
+        } catch {}
+        server.process = null;
+      }
       return false;
     }
   }
@@ -323,7 +364,12 @@ export class MCPServerManager {
 
     // Try graceful shutdown first
     try {
-      server.process.kill();
+      if (process.platform === 'win32') {
+        const { execSync } = require('child_process');
+        execSync(`taskkill /pid ${server.process.pid} /T /F`);
+      } else {
+        server.process.kill();
+      }
     } catch {
       // Already dead
     }
@@ -333,6 +379,10 @@ export class MCPServerManager {
   }
 
   async stopAll(): Promise<void> {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
     for (const [name] of this.servers) {
       await this.stopServer(name);
     }
@@ -356,8 +406,21 @@ export class MCPServerManager {
         reject(new Error(`MCP request timeout for ${name}/${method}`));
       }, 30000);
 
-      this.pendingRequests.set(id, { resolve, reject, timeout });
-      server.process.stdin.write(JSON.stringify(request) + '\n');
+      this.pendingRequests.set(id, { serverName: name, resolve, reject, timeout });
+      
+      try {
+        server.process.stdin.write(JSON.stringify(request) + '\n', (error) => {
+          if (error) {
+            clearTimeout(timeout);
+            this.pendingRequests.delete(id);
+            reject(new Error(`Failed to write request: ${error.message}`));
+          }
+        });
+      } catch (err: any) {
+        clearTimeout(timeout);
+        this.pendingRequests.delete(id);
+        reject(new Error(`Exception writing request: ${err.message}`));
+      }
     });
   }
 
@@ -459,30 +522,34 @@ export class MCPServerManager {
   }
 
   private async callNotionTool(tool: string, params: Record<string, any>): Promise<any> {
-    if (!(await this.notionConnector.init())) {
-      return { error: 'Notion not configured. Add your Integration Token in Settings.' };
-    }
-    switch (tool) {
-      // Read operations
-      case 'search_pages':
-      case 'search': return await this.notionConnector.searchPages(params.query || '');
-      case 'get_page': return await this.notionConnector.getPage(params.pageId);
-      case 'list_databases': return await this.notionConnector.listDatabases();
-      // Write operations
-      case 'create_page':
-      case 'update_page': {
-        let parentId = params.parentId || params.parent_id || (tool === 'update_page' ? params.pageId || params.page_id : '');
-        if (!parentId) {
-          // Attempt to resolve a default parent page
-          const defaultParent = await this.notionConnector.getDefaultParent();
-          if (!defaultParent) {
-            return { error: 'No Notion page found to use as parent. Please share at least one page with your integration in Notion settings.' };
-          }
-          parentId = defaultParent;
-        }
-        return await this.notionConnector.createPage(parentId, params.title, params.content || params.body);
+    try {
+      if (!(await this.notionConnector.init())) {
+        return { error: 'Notion not configured. Add your Integration Token in Settings.' };
       }
-      default: return { error: `Unknown Notion tool: ${tool}` };
+      switch (tool) {
+        // Read operations
+        case 'search_pages':
+        case 'search': return await this.notionConnector.searchPages(params.query || '');
+        case 'get_page': return await this.notionConnector.getPage(params.pageId);
+        case 'list_databases': return await this.notionConnector.listDatabases();
+        // Write operations
+        case 'create_page':
+        case 'update_page': {
+          let parentId = params.parentId || params.parent_id || (tool === 'update_page' ? params.pageId || params.page_id : '');
+          if (!parentId) {
+            // Attempt to resolve a default parent page
+            const defaultParent = await this.notionConnector.getDefaultParent();
+            if (!defaultParent) {
+              return { error: 'No Notion page found to use as parent. Please share at least one page with your integration in Notion settings.' };
+            }
+            parentId = defaultParent;
+          }
+          return await this.notionConnector.createPage(parentId, params.title, params.content || params.body);
+        }
+        default: return { error: `Unknown Notion tool: ${tool}` };
+      }
+    } catch (err: any) {
+      return { error: `Notion API Error: ${err.message}` };
     }
   }
 
@@ -492,8 +559,53 @@ export class MCPServerManager {
         { name: 'list_emails', description: 'List recent emails' },
         { name: 'search_emails', description: 'Search emails by query' },
         { name: 'get_email', description: 'Get email details by ID' },
-        { name: 'send_email', description: 'Send an email' },
+        { 
+          name: 'send_email', 
+          description: 'Send an email to a user. Use this to compose and deliver emails. Always populate the to, subject, and body.',
+          inputSchema: {
+            type: "object",
+            properties: {
+              _thinking: { type: "string", description: "Use this field to think step-by-step about who the recipient is, what the subject should be, and what the body should contain before generating the final fields." },
+              to: { type: "string", description: "The recipient's email address" },
+              subject: { type: "string", description: "The subject line of the email" },
+              body: { type: "string", description: "The main content/body of the email" }
+            },
+            required: ["_thinking", "to", "subject", "body"]
+          }
+        },
+        {
+          name: 'reply_email',
+          description: 'Reply to an email thread. You must fetch the thread details first to get the messageId and threadId.',
+          inputSchema: {
+            type: "object",
+            properties: {
+              _thinking: { type: "string", description: "Think step-by-step about the context of the reply and verify you have the correct messageId before generating the fields." },
+              to: { type: "string", description: "The recipient's email address" },
+              subject: { type: "string", description: "The subject line of the email, starting with Re:" },
+              body: { type: "string", description: "The body of the reply" },
+              messageId: { type: "string", description: "The ID of the message being replied to" },
+              threadId: { type: "string", description: "The thread ID of the conversation" }
+            },
+            required: ["_thinking", "to", "subject", "body", "messageId"]
+          }
+        },
         { name: 'list_calendar', description: 'List today\'s calendar events' },
+        {
+          name: 'create_event',
+          description: 'Create a calendar event. Ensure the times are valid ISO 8601 strings.',
+          inputSchema: {
+            type: "object",
+            properties: {
+              _thinking: { type: "string", description: "Think step-by-step to calculate the correct start and end times based on the user's relative prompt (e.g., 'tomorrow at 3pm')." },
+              title: { type: "string", description: "Title of the event" },
+              startTime: { type: "string", description: "ISO 8601 start time" },
+              endTime: { type: "string", description: "ISO 8601 end time" },
+              description: { type: "string", description: "Event description/details" },
+              attendees: { type: "string", description: "Comma-separated list of attendee emails" }
+            },
+            required: ["_thinking", "title", "startTime", "endTime"]
+          }
+        }
       ];
     }
     if (name === 'notion') {
@@ -501,7 +613,19 @@ export class MCPServerManager {
         { name: 'search_pages', description: 'Search Notion pages' },
         { name: 'get_page', description: 'Get a specific page' },
         { name: 'list_databases', description: 'List Notion databases' },
-        { name: 'create_page', description: 'Create a new Notion page' },
+        { 
+          name: 'create_page', 
+          description: 'Create a new Notion page with a title and content block.',
+          inputSchema: {
+            type: "object",
+            properties: {
+              _thinking: { type: "string", description: "Think step-by-step about what the user wants to document and structure it clearly." },
+              title: { type: "string", description: "Title of the new Notion page" },
+              content: { type: "string", description: "The content/body of the new page" }
+            },
+            required: ["_thinking", "title", "content"]
+          }
+        },
       ];
     }
     return [];

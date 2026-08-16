@@ -51,6 +51,14 @@ export interface ToolExecution {
   deleted?: number;
 }
 
+export interface SyncQueueItem {
+  id: string;
+  table_name: string;
+  operation: "INSERT" | "UPDATE" | "DELETE";
+  data: any;
+  timestamp: string;
+}
+
 // ── Database Singleton ─────────────────────────────────────────────────────────
 
 let db: any = null;
@@ -70,6 +78,15 @@ function getDbPath(): string {
 
 let isPersisting = false;
 let pendingPersist = false;
+let persistTimer: NodeJS.Timeout | null = null;
+
+function schedulePersist(): void {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistToDisk();
+  }, 250);
+}
 
 async function persistToDisk(): Promise<void> {
   if (!db) return;
@@ -82,13 +99,15 @@ async function persistToDisk(): Promise<void> {
   try {
     const data = db.export();
     const buffer = Buffer.from(data);
-    await fs.promises.writeFile(dbPath, buffer);
+    const tmpPath = dbPath + '.tmp';
+    await fs.promises.writeFile(tmpPath, buffer);
+    await fs.promises.rename(tmpPath, dbPath);
   } catch (err) {
     console.error("[Atlas Store] Failed to persist database:", err);
   } finally {
     isPersisting = false;
     if (pendingPersist) {
-      persistToDisk();
+      schedulePersist();
     }
   }
 }
@@ -98,7 +117,9 @@ function persistToDiskSync(): void {
   try {
     const data = db.export();
     const buffer = Buffer.from(data);
-    fs.writeFileSync(dbPath, buffer);
+    const tmpPath = dbPath + '.tmp';
+    fs.writeFileSync(tmpPath, buffer);
+    fs.renameSync(tmpPath, dbPath);
   } catch (err) {
     console.error("[Atlas Store] Failed to persist database synchronously:", err);
   }
@@ -125,7 +146,12 @@ export async function initDB(): Promise<void> {
     } else {
       db = new SQL.Database();
     }
-  } catch {
+  } catch (err) {
+    console.error("[Atlas Store] CRITICAL: Database load failed, creating backup:", err);
+    try {
+      const backupPath = dbPath + `.backup-${Date.now()}`;
+      fs.copyFileSync(dbPath, backupPath);
+    } catch (e) {}
     db = new SQL.Database();
   }
 
@@ -171,6 +197,15 @@ export async function initDB(): Promise<void> {
         deleted INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS sync_queue (
+        id TEXT PRIMARY KEY,
+        table_name TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        data TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0
+      );
+
       CREATE INDEX IF NOT EXISTS idx_messages_conversationId ON messages(conversation_id);
     `);
     
@@ -187,7 +222,7 @@ export async function initDB(): Promise<void> {
     throw err;
   }
 
-  persistToDisk();
+  await persistToDisk();
 }
 
 /**
@@ -201,7 +236,17 @@ export function closeDB(): void {
   }
 }
 
+export function getDB(): any {
+  return db;
+}
+
+export function forcePersist(): void {
+  persistToDisk();
+}
+
 // ── Conversation Operations ────────────────────────────────────────────────────
+
+import { syncManager } from "./cloud-sync";
 
 export function createConversation(title: string, userId: string = "local"): Conversation {
   if (!db) throw new Error("Database not initialized");
@@ -221,59 +266,33 @@ export function createConversation(title: string, userId: string = "local"): Con
   }
   persistToDisk();
 
-  return { id, user_id: userId, created_at: createdAt, title };
+  const conv = { id, user_id: userId, created_at: createdAt, title };
+  syncManager.queueDelta({
+    table: "conversations",
+    operation: "INSERT",
+    data: conv,
+    timestamp: createdAt
+  });
+
+  return conv;
 }
 
 export function listConversations(limit: number = 50): Conversation[] {
   if (!db) return [];
   const stmt = db.prepare("SELECT * FROM conversations ORDER BY created_at DESC LIMIT ?");
-  stmt.bind([limit]);
-  const results: Conversation[] = [];
-  while (stmt.step()) {
-    results.push(stmt.getAsObject() as unknown as Conversation);
-  }
-  stmt.free();
-  return results;
-}
-
-export function getConversation(id: string): Conversation | undefined {
-  if (!db) return undefined;
-
-  const cached = conversationCache.get(id);
-  if (cached) return cached;
-
-  const stmt = db.prepare("SELECT * FROM conversations WHERE id = ?");
-  stmt.bind([id]);
-  if (stmt.step()) {
-    const row = stmt.getAsObject() as unknown as Conversation;
-    stmt.free();
-    conversationCache.set(id, row);
-    return row;
-  }
-  stmt.free();
-  return undefined;
-}
-
-export function updateConversationTitle(id: string, title: string): void {
-  if (!db) return;
-  db.run("BEGIN IMMEDIATE");
   try {
-    db.run("UPDATE conversations SET title = ? WHERE id = ?", [title, id]);
-    db.run("COMMIT");
-  } catch (err) {
-    db.run("ROLLBACK");
-    throw err;
-  }
-  persistToDisk();
-  
-  const cached = conversationCache.get(id);
-  if (cached) {
-    cached.title = title;
-    conversationCache.set(id, cached);
+    stmt.bind([limit]);
+    const results: Conversation[] = [];
+    while (stmt.step()) {
+      results.push(stmt.getAsObject() as unknown as Conversation);
+    }
+    return results;
+  } finally {
+    stmt.free();
   }
 }
 
-// ── Message Operations ─────────────────────────────────────────────────────────
+
 
 export function saveMessage(
   conversationId: string,
@@ -299,7 +318,15 @@ export function saveMessage(
 
   messagesCache.clear();
 
-  return { id, conversation_id: conversationId, role, content, timestamp };
+  const msg = { id, conversation_id: conversationId, role, content, timestamp };
+  syncManager.queueDelta({
+    table: "messages",
+    operation: "INSERT",
+    data: msg,
+    timestamp
+  });
+
+  return msg;
 }
 
 export function getConversationHistory(
@@ -315,15 +342,17 @@ export function getConversationHistory(
   const stmt = db.prepare(
     "SELECT * FROM messages WHERE conversation_id = ? ORDER BY timestamp ASC LIMIT ?"
   );
-  stmt.bind([conversationId, limit]);
-  const results: Message[] = [];
-  while (stmt.step()) {
-    results.push(stmt.getAsObject() as unknown as Message);
+  try {
+    stmt.bind([conversationId, limit]);
+    const results: Message[] = [];
+    while (stmt.step()) {
+      results.push(stmt.getAsObject() as unknown as Message);
+    }
+    messagesCache.set(cacheKey, results);
+    return results;
+  } finally {
+    stmt.free();
   }
-  stmt.free();
-
-  messagesCache.set(cacheKey, results);
-  return results;
 }
 
 // ── Tool Execution Operations ──────────────────────────────────────────────────
@@ -354,7 +383,7 @@ export function saveToolExecution(
   }
   persistToDisk();
 
-  return {
+  const exec = {
     id,
     conversation_id: conversationId,
     server,
@@ -363,65 +392,120 @@ export function saveToolExecution(
     result: resultJson,
     timestamp,
   };
+  syncManager.queueDelta({
+    table: "tool_executions",
+    operation: "INSERT",
+    data: exec,
+    timestamp
+  });
+
+  return exec;
 }
 
-export function getToolExecutions(
-  conversationId: string,
-  limit: number = 50
-): ToolExecution[] {
-  if (!db) return [];
-  const stmt = db.prepare(
-    "SELECT * FROM tool_executions WHERE conversation_id = ? ORDER BY timestamp DESC LIMIT ?"
-  );
-  stmt.bind([conversationId, limit]);
-  const results: ToolExecution[] = [];
-  while (stmt.step()) {
-    results.push(stmt.getAsObject() as unknown as ToolExecution);
-  }
-  stmt.free();
-  return results;
-}
+// ── Sync Queue Operations ──────────────────────────────────────────────────────
 
-// ── Config Operations ──────────────────────────────────────────────────────────
-
-export function getConfig(key: string): string | undefined {
-  if (!db) return undefined;
-  const stmt = db.prepare("SELECT value FROM config WHERE key = ?");
-  stmt.bind([key]);
-  if (stmt.step()) {
-    const row = stmt.getAsObject() as unknown as { value: string };
-    stmt.free();
-    return row.value;
-  }
-  stmt.free();
-  return undefined;
-}
-
-export function setConfig(key: string, value: string): void {
+export function enqueueSync(table: string, operation: string, data: any, timestamp: string) {
   if (!db) return;
+  const id = randomUUID();
   db.run("BEGIN IMMEDIATE");
   try {
     db.run(
-      "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
-      [key, value]
+      "INSERT INTO sync_queue (id, table_name, operation, data, timestamp) VALUES (?, ?, ?, ?, ?)",
+      [id, table, operation, JSON.stringify(data), timestamp]
     );
     db.run("COMMIT");
   } catch (err) {
     db.run("ROLLBACK");
-    throw err;
+    console.error("[Atlas Store] Failed to enqueue sync:", err);
   }
   persistToDisk();
 }
 
-export function deleteConfig(key: string): void {
+export function getSyncQueue(): SyncQueueItem[] {
+  if (!db) return [];
+  const stmt = db.prepare("SELECT * FROM sync_queue ORDER BY timestamp ASC");
+  const results: SyncQueueItem[] = [];
+  try {
+    while (stmt.step()) {
+      const row = stmt.getAsObject();
+      results.push({
+        id: row.id as string,
+        table_name: row.table_name as string,
+        operation: row.operation as any,
+        data: JSON.parse(row.data as string),
+        timestamp: row.timestamp as string
+      });
+    }
+  } catch (err) {
+    console.error("[Atlas Store] Failed to get sync queue:", err);
+  } finally {
+    stmt.free();
+  }
+  return results;
+}
+
+export function removeSyncItem(id: string) {
   if (!db) return;
   db.run("BEGIN IMMEDIATE");
   try {
-    db.run("DELETE FROM config WHERE key = ?", [key]);
+    db.run("DELETE FROM sync_queue WHERE id = ?", [id]);
     db.run("COMMIT");
   } catch (err) {
     db.run("ROLLBACK");
-    throw err;
+  }
+  persistToDisk();
+}
+
+export function updateLocalRecord(table: string, data: any) {
+  if (!db) return;
+  
+  // Prevent SQL injection on table and column names
+  if (!/^[a-zA-Z0-9_]+$/.test(table)) {
+    console.error("[Atlas Store] Invalid table name:", table);
+    return;
+  }
+  
+  const columns = Object.keys(data);
+  for (const col of columns) {
+    if (!/^[a-zA-Z0-9_]+$/.test(col)) {
+      console.error("[Atlas Store] Invalid column name:", col);
+      return;
+    }
+  }
+
+  const values = Object.values(data);
+  const setClause = columns.map(c => `${c} = ?`).join(", ");
+  
+  db.run("BEGIN IMMEDIATE");
+  try {
+    db.run(`UPDATE ${table} SET ${setClause} WHERE id = ?`, [...values, data.id]);
+    if (db.getRowsModified() === 0) {
+      const placeholders = columns.map(() => "?").join(", ");
+      db.run(`INSERT INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`, values);
+    }
+    db.run("COMMIT");
+  } catch(e) {
+    db.run("ROLLBACK");
+  }
+
+  // Invalidate caches — updateLocalRecord is called by cloud sync,
+  // so stale reads would otherwise occur after remote updates.
+  conversationCache.invalidate(data.id);
+  messagesCache.clear(); // messages cache uses composite keys — clear all
+
+  schedulePersist();
+}
+
+export function clearCacheAndQueue(): void {
+  conversationCache.clear();
+  messagesCache.clear();
+  if (!db) return;
+  db.run("BEGIN IMMEDIATE");
+  try {
+    db.run("DELETE FROM sync_queue");
+    db.run("COMMIT");
+  } catch (err) {
+    db.run("ROLLBACK");
   }
   persistToDisk();
 }

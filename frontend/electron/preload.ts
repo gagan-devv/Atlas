@@ -32,6 +32,30 @@ contextBridge.exposeInMainWorld("atlasElectron", {
   parseFile: (filePath: string): Promise<{ type: 'text' | 'image', content: string, mimeType?: string, filename: string }> =>
     ipcRenderer.invoke("parse-file", filePath),
 
+  /** Window controls */
+  windowMinimize: (): Promise<void> => ipcRenderer.invoke("window-minimize"),
+  windowMaximize: (): Promise<void> => ipcRenderer.invoke("window-maximize"),
+  windowClose: (): Promise<void> => ipcRenderer.invoke("window-close"),
+
+  onWindowMaximized: (callback: () => void): (() => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("window-maximized", handler);
+    return () => ipcRenderer.removeListener("window-maximized", handler);
+  },
+  onWindowUnmaximized: (callback: () => void): (() => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("window-unmaximized", handler);
+    return () => ipcRenderer.removeListener("window-unmaximized", handler);
+  },
+  onSyncStateChange: (callback: (state: "synced" | "syncing" | "offline" | "conflict") => void): (() => void) => {
+    const handler = (_event: any, state: "synced" | "syncing" | "offline" | "conflict") => callback(state);
+    ipcRenderer.on("sync-state-change", handler);
+    return () => ipcRenderer.removeListener("sync-state-change", handler);
+  },
+  getSyncState: (): Promise<"synced" | "syncing" | "offline" | "conflict"> =>
+    ipcRenderer.invoke("sync-get-state"),
+
+
   /**
    * Subscribe to the global Cmd+Space command bar toggle event.
    * Returns an unsubscribe function.
@@ -43,7 +67,7 @@ contextBridge.exposeInMainWorld("atlasElectron", {
   },
 
   /** Listen for OAuth callback from system browser */
-  onOAuthCallback: (callback: (data: { access_token: string; refresh_token: string }) => void): (() => void) => {
+  onOAuthCallback: (callback: (data: { access_token?: string; refresh_token?: string; error?: string }) => void): (() => void) => {
     const handler = (_event: any, data: any) => callback(data);
     ipcRenderer.on("oauth-callback", handler);
     return () => ipcRenderer.removeListener("oauth-callback", handler);
@@ -54,6 +78,22 @@ contextBridge.exposeInMainWorld("atlasElectron", {
   /** Check if Ollama is running and list available models */
   checkOllamaHealth: (): Promise<{ available: boolean; models?: string[] }> =>
     ipcRenderer.invoke("ollama-health"),
+
+  /** Verify inference actually works */
+  verifyOllamaInference: (): Promise<boolean> =>
+    ipcRenderer.invoke("ollama-verify-inference"),
+
+  /** Check if Ollama is installed on the system */
+  checkOllamaInstalled: (): Promise<boolean> =>
+    ipcRenderer.invoke("ollama-is-installed"),
+
+  /** Start the Ollama daemon */
+  startOllama: (): Promise<void> =>
+    ipcRenderer.invoke("ollama-start"),
+
+  /** Install Ollama on the system */
+  installOllama: (): Promise<void> =>
+    ipcRenderer.invoke("ollama-install"),
 
   /**
    * Send a chat message to Ollama for streaming completion.
@@ -221,6 +261,14 @@ contextBridge.exposeInMainWorld("atlasElectron", {
     ): Promise<{ id: string; email: string; full_name: string; created_at: string; updated_at: string }> =>
       ipcRenderer.invoke("auth-login", { email, password }),
 
+    /** Login via Google OAuth */
+    loginWithGoogle: (
+      email: string,
+      fullName: string,
+      sub: string
+    ): Promise<{ id: string; email: string; full_name: string; created_at: string; updated_at: string }> =>
+      ipcRenderer.invoke("auth-login-google", { email, fullName, sub }),
+
     /** Logout the current user */
     logout: (): Promise<void> =>
       ipcRenderer.invoke("auth-logout"),
@@ -264,11 +312,13 @@ contextBridge.exposeInMainWorld("atlasElectron", {
       ipcRenderer.invoke("token-list-configured"),
   },
 
-  // ── Google OAuth API ────────────────────────────────────────────────────────
-
   /** Start Google OAuth flow in a popup window */
   startGoogleOAuth: (clientId: string, clientSecret: string): Promise<{ success: boolean; tokens?: any; error?: string }> =>
     ipcRenderer.invoke('google-oauth-start', { clientId, clientSecret }),
+
+  /** Get the dynamically assigned OAuth port for login callbacks */
+  getOAuthPort: (): Promise<number> =>
+    ipcRenderer.invoke('get-oauth-port'),
 });
 
 // TypeScript global declaration (used in renderer)
@@ -279,8 +329,18 @@ export type AtlasElectronAPI = {
   setTheme: (theme: "dark" | "light") => Promise<void>;
   selectDirectory: () => Promise<string[]>;
   parseFile: (filePath: string) => Promise<{ type: 'text' | 'image', content: string, mimeType?: string, filename: string }>;
+  windowMinimize: () => Promise<void>;
+  windowMaximize: () => Promise<void>;
+  windowClose: () => Promise<void>;
+  onWindowMaximized: (callback: () => void) => () => void;
+  onWindowUnmaximized: (callback: () => void) => () => void;
   onToggleCommandBar: (callback: () => void) => () => void;
+  onOAuthCallback: (callback: (data: { access_token?: string; refresh_token?: string; error?: string }) => void) => () => void;
   checkOllamaHealth: () => Promise<{ available: boolean; models?: string[] }>;
+  verifyOllamaInference: () => Promise<boolean>;
+  checkOllamaInstalled: () => Promise<boolean>;
+  startOllama: () => Promise<void>;
+  installOllama: () => Promise<void>;
   sendChatMessage: (
     messages: Array<{ role: string; content: string }>,
     model?: string
@@ -323,6 +383,13 @@ export type AtlasElectronAPI = {
       created_at: string;
       updated_at: string;
     }>;
+    loginWithGoogle: (email: string, fullName: string, sub: string) => Promise<{
+      id: string;
+      email: string;
+      full_name: string;
+      created_at: string;
+      updated_at: string;
+    }>;
     logout: () => Promise<void>;
     getCurrentUser: () => Promise<{
       id: string;
@@ -352,6 +419,7 @@ export type AtlasElectronAPI = {
   };
   // Google OAuth API
   startGoogleOAuth: (clientId: string, clientSecret: string) => Promise<{ success: boolean; tokens?: any; error?: string }>;
+  getOAuthPort: () => Promise<number>;
 };
 
 declare global {

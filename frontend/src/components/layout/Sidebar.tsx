@@ -23,7 +23,9 @@ import { cn } from "@/lib/utils";
 import { connectorsAPI, type ConnectorProvider } from "@/lib/api/connectors";
 import { useAuthStore } from "@/lib/store/useAuthStore";
 import { useChatStore } from "@/lib/store/useChatStore";
-
+import { useAppStore } from "@/lib/store/useAppStore";
+import { useWebSocketStore } from "@/lib/store/useWebSocketStore";
+import { Cloud, CloudOff, RefreshCw, AlertTriangle } from "lucide-react";
 interface NavItem {
   id: string;
   label: string;
@@ -37,11 +39,11 @@ const navItems: NavItem[] = [
 ];
 
 const providerMeta: Record<ConnectorProvider, { label: string; icon: React.ReactNode }> = {
-  google_workspace: { label: "Google Workspace", icon: <GoogleLogo size={14} /> },
-  github:           { label: "GitHub",           icon: <GitHubLogo size={14} /> },
-  local_fs:         { label: "Local Files",      icon: <LocalFilesLogo size={14} /> },
-  slack:            { label: "Slack",            icon: <SlackLogo size={14} /> },
-  notion:           { label: "Notion",           icon: <NotionLogo size={14} /> },
+  google_workspace: { label: "Google Workspace", icon: <GoogleLogo size={14} className="text-[#EA4335]" /> },
+  github:           { label: "GitHub",           icon: <GitHubLogo size={14} className="text-[#181717] dark:text-white" /> },
+  local_fs:         { label: "Local Files",      icon: <LocalFilesLogo size={14} className="text-amber-400" /> },
+  slack:            { label: "Slack",            icon: <SlackLogo size={14} className="text-[#E01E5A]" /> },
+  notion:           { label: "Notion",           icon: <NotionLogo size={14} className="text-[#000000] dark:text-white" /> },
   jira:             { label: "Jira",             icon: <JiraLogo size={14} /> },
   linear:           { label: "Linear",           icon: <LinearLogo size={14} /> },
 };
@@ -72,6 +74,7 @@ function getStatusLabel(status: string): string {
 }
 
 function getRelativeTime(dateStr: string): string {
+  if (!dateStr || isNaN(new Date(dateStr).getTime())) return "";
   const now = Date.now();
   const date = new Date(dateStr).getTime();
   const diffMs = now - date;
@@ -89,12 +92,14 @@ function getRelativeTime(dateStr: string): string {
 export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
-  const { user } = useAuthStore();
+  const user = useAuthStore.use.user();
 
   // ── Avatar state ──────────────────────────────────────────────────
   const [avatar, setAvatar] = useState<string | null>(null);
+  const [isMounted, setIsMounted] = useState(false);
 
   useEffect(() => {
+    setIsMounted(true);
     const stored = localStorage.getItem('atlas-profile-avatar');
     if (stored) setAvatar(stored);
     const handleFocus = () => {
@@ -123,7 +128,35 @@ export function Sidebar() {
   const setActiveConversation = useChatStore((s) => s.setActiveConversation);
   const removeConversation = useChatStore((s) => s.removeConversation);
 
-  const recentConversations = conversations.slice(0, 10);
+  const [syncState, setSyncState] = useState<"synced" | "syncing" | "offline" | "conflict">("synced");
+  const [syncLabel, setSyncLabel] = useState<string>("All changes synced");
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.atlasElectron?.onSyncStateChange) {
+      window.atlasElectron.getSyncState?.().then(state => {
+        setSyncState(state);
+      }).catch(console.error);
+
+      const unsub = window.atlasElectron.onSyncStateChange((state) => {
+        setSyncState(state);
+      });
+      return () => unsub();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (syncState === "offline") {
+      setSyncLabel(typeof window !== "undefined" && !navigator.onLine ? "Offline (No Internet)" : "Disconnected from Cloud");
+    } else if (syncState === "syncing") {
+      setSyncLabel(`Syncing...`);
+    } else if (syncState === "conflict") {
+      setSyncLabel("Sync Conflict / Error");
+    } else {
+      setSyncLabel("All changes synced");
+    }
+  }, [syncState]);
+
+  const recentConversations = isMounted ? conversations.slice(0, 10) : [];
 
   const connectorItems = connectors.map((c) => ({
     id: c.id,
@@ -133,19 +166,10 @@ export function Sidebar() {
     status: c.status,
   }));
 
-  const navigateToIntegrations = () => {
-    router.push("/settings");
-  };
-
   const handleNewChat = () => {
     setActiveConversation(null);
     // Force navigation even if already on /chat
     router.push(`/chat?t=${Date.now()}`);
-  };
-
-  const handleConversationClick = (id: string) => {
-    setActiveConversation(id);
-    router.push(`/chat?id=${id}`);
   };
 
   return (
@@ -160,7 +184,7 @@ export function Sidebar() {
       {/* Logo */}
       <div className="px-4 mb-6">
         <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-white flex items-center justify-center shadow-sm">
+          <div className="w-8 h-8 rounded-xl bg-white flex items-center justify-center">
             <img src="/logo.png" alt="Atlas" className="w-6 h-6" />
           </div>
           <span className="text-sm font-bold text-[var(--text-primary)] tracking-tight">
@@ -220,13 +244,11 @@ export function Sidebar() {
           <div className="px-3 py-2 text-xs text-[var(--text-muted)]">Loading...</div>
         ) : (
           connectorItems.map((c) => (
-            <div
+            <Link
               key={c.id}
-              onClick={() => router.push(`/settings?connector=${c.id}`)}
+              href={`/settings?connector=${c.id}`}
+              prefetch={true}
               className="flex items-center gap-2.5 px-3 py-1.5 rounded-xl text-xs text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] cursor-pointer transition-colors group"
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") router.push(`/settings?connector=${c.id}`); }}
               title={`Manage ${c.label}`}
             >
               <span>{c.icon}</span>
@@ -238,20 +260,21 @@ export function Sidebar() {
                 )}
                 aria-label={getStatusLabel(c.status)}
               />
-            </div>
+            </Link>
           ))
         )}
 
         {/* Add connector prompt — only show if not all integrations are connected */}
         {connectorItems.length < 5 && (
-          <button
-            onClick={navigateToIntegrations}
-            className="flex items-center gap-2 px-3 py-2 mt-2 rounded-xl text-xs text-[var(--accent)] hover:bg-[var(--accent)]/5 transition-colors border border-[var(--border-default)] hover:border-[var(--accent)]/30"
+          <Link
+            href="/settings"
+            prefetch={true}
+            className="flex items-center gap-2 px-3 py-2 mt-2 rounded-xl text-xs text-[var(--accent)] hover:bg-[var(--accent)]/5 transition-colors"
             aria-label="Connect a new integration"
           >
             <Plus size={12} />
             <span>Add Integration</span>
-          </button>
+          </Link>
         )}
       </div>
 
@@ -264,7 +287,7 @@ export function Sidebar() {
         {/* New Chat Button */}
         <button
           onClick={handleNewChat}
-          className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-[var(--accent)] hover:bg-[var(--accent)]/5 transition-colors border border-[var(--border-default)] hover:border-[var(--accent)]/30 w-full flex-shrink-0"
+          className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-[var(--accent)] hover:bg-[var(--accent)]/5 transition-colors w-full flex-shrink-0"
           aria-label="Start a new chat conversation"
         >
           <Plus size={12} />
@@ -277,14 +300,11 @@ export function Sidebar() {
             {recentConversations.map((conv) => {
               const isActive = activeConversationId === conv.id && pathname.startsWith("/chat");
               return (
-                <div
+                <Link
                   key={conv.id}
-                  onClick={() => handleConversationClick(conv.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") handleConversationClick(conv.id);
-                  }}
-                  role="listitem"
-                  tabIndex={0}
+                  href={`/chat?id=${conv.id}`}
+                  onClick={() => setActiveConversation(conv.id)}
+                  prefetch={true}
                   className={cn(
                     "flex items-center gap-2 px-3 py-1.5 rounded-xl cursor-pointer transition-colors group",
                     isActive
@@ -298,13 +318,20 @@ export function Sidebar() {
                     {getRelativeTime(conv.createdAt)}
                   </span>
                   <button
-                    onClick={(e) => { e.stopPropagation(); removeConversation(conv.id); }}
-                    className="flex-shrink-0 opacity-0 group-hover:opacity-100 transition-opacity text-[var(--text-muted)] hover:text-red-400"
+                    onClick={(e) => { 
+                      e.preventDefault(); 
+                      e.stopPropagation(); 
+                      removeConversation(conv.id);
+                      if (activeConversationId === conv.id) {
+                        handleNewChat();
+                      }
+                    }}
+                    className="flex-shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-[var(--text-muted)] hover:text-red-400"
                     aria-label="Delete conversation"
                   >
                     <Trash2 size={11} />
                   </button>
-                </div>
+                </Link>
               );
             })}
           </div>
@@ -312,31 +339,31 @@ export function Sidebar() {
       </div>
 
       {/* Bottom: Profile + Settings */}
-      <div className="px-2 pt-4 border-t border-[var(--border-subtle)]">
+      <div className="px-2 pt-4">
         {/* Profile card */}
-        <Link href="/profile" className="block mb-2">
+        <Link href="/profile" prefetch={true} className="block mb-2 w-full text-left">
           <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer">
             <div className="w-8 h-8 rounded-full overflow-hidden bg-[var(--bg-tertiary)] flex items-center justify-center flex-shrink-0">
               {avatar ? (
                 <img src={avatar} alt="" className="w-full h-full object-cover" />
               ) : (
                 <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                  {user?.full_name?.[0]?.toUpperCase() || user?.email?.[0]?.toUpperCase() || 'U'}
+                  {isMounted ? (user?.full_name?.[0]?.toUpperCase() || user?.email?.[0]?.toUpperCase() || 'U') : 'U'}
                 </span>
               )}
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium text-[var(--text-primary)] truncate">
-                {user?.full_name || 'User'}
+                {isMounted ? (user?.full_name || 'User') : 'User'}
               </p>
               <p className="text-[10px] text-[var(--text-muted)] truncate">
-                {user?.email || ''}
+                {isMounted ? (user?.email || '') : ''}
               </p>
             </div>
           </div>
         </Link>
-        <Link href="/settings" prefetch={true} aria-label="Open settings">
-          <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer">
+        <Link href="/settings" prefetch={true} aria-label="Open settings" className="block w-full mb-1">
+          <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer w-full text-left">
             <Settings size={16} />
             <span>Settings</span>
           </div>
@@ -345,7 +372,6 @@ export function Sidebar() {
           id="logout-btn"
           onClick={() => {
             useAuthStore.getState().logout();
-            router.push('/login');
           }}
           className="flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-red-400 transition-colors cursor-pointer w-full"
         >

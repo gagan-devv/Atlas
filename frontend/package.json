@@ -1,8 +1,12 @@
 {
-  "name": "atlas-frontend",
-  "version": "0.1.0",
+  "name": "atlas",
+  "productName": "Atlas",
+  "version": "0.1.0-beta",
   "private": true,
   "repository": "https://github.com/AnshX01/Atlas",
+  "author": "AnshX01",
+  "description": "Atlas",
+  "main": "dist-electron/main.js",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -12,26 +16,11 @@
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\"",
     "test": "jest --passWithNoTests",
     "test:watch": "jest --watch",
+    "test:e2e": "playwright test",
     "electron-compile": "npx tsup electron/main.ts electron/preload.ts --outDir dist-electron --format cjs --external electron --external sql.js",
     "electron-dev": "concurrently \"npm run dev -- --port 3000\" \"wait-on http://localhost:3000 && npm run electron-compile && electron dist-electron/main.js\"",
-    "electron-build": "next build && electron-builder build",
+    "electron-build": "next build && npm run electron-compile && electron-builder build",
     "postinstall": "electron-builder install-app-deps"
-  },
-  "build": {
-    "appId": "com.atlas.app",
-    "productName": "Atlas",
-    "directories": {
-      "output": "dist"
-    },
-    "mac": {
-      "target": ["dmg"]
-    },
-    "win": {
-      "target": ["nsis"]
-    },
-    "linux": {
-      "target": ["AppImage"]
-    }
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
@@ -43,15 +32,22 @@
     "@radix-ui/react-scroll-area": "^1.1.0",
     "@radix-ui/react-separator": "^1.1.0",
     "@radix-ui/react-tooltip": "^1.1.0",
+    "@supabase/supabase-js": "^2.112.3",
     "@tanstack/react-query": "^5.40.0",
     "axios": "^1.7.0",
     "clsx": "^2.1.0",
     "date-fns": "^3.6.0",
+    "electron-serve": "^3.0.1",
     "framer-motion": "^11.2.0",
+    "fuse.js": "^7.5.0",
     "lucide-react": "^0.390.0",
     "next": "^16.3.0",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
+    "react-hot-toast": "^2.6.0",
+    "react-markdown": "^10.1.0",
+    "react-syntax-highlighter": "^16.1.1",
+    "remark-gfm": "^4.0.1",
     "sql.js": "^1.14.1",
     "tailwind-merge": "^2.3.0",
     "typescript": "^5.4.0",
@@ -65,6 +61,7 @@
     "@types/node": "^20.14.0",
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",
+    "@types/react-syntax-highlighter": "^15.5.13",
     "@typescript-eslint/eslint-plugin": "^7.13.0",
     "@typescript-eslint/parser": "^7.13.0",
     "autoprefixer": "^10.4.0",

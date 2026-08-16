@@ -20,7 +20,8 @@
 import { app } from "electron";
 import * as fs from "fs";
 import * as path from "path";
-import { encryptData, decryptData, getEncryptionKey } from "./crypto";
+import { encryptData, decryptData, getEncryptionKey, getHashedEmailId, getCrossDeviceKey } from "./crypto";
+import { syncManager } from "./cloud-sync";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -61,15 +62,29 @@ function readStore(): TokenStoreData {
     }
     const raw = fs.readFileSync(storePath, "utf-8");
     
-    // Check if it's plaintext JSON
+    // Reject plaintext JSON — tokens MUST be encrypted at rest.
+    // A file starting with '{' means it was written without encryption (legacy or bug).
+    // Back it up and return empty so the user is prompted to re-authenticate.
     if (raw.trim().startsWith("{")) {
-      return JSON.parse(raw) as TokenStoreData;
+      console.error("[Token Store] SECURITY: Plaintext token store detected. Backing up and clearing.");
+      const backupPath = storePath + ".plaintext-backup";
+      try { fs.copyFileSync(storePath, backupPath); } catch {}
+      try { fs.unlinkSync(storePath); } catch {}
+      try {
+        const { BrowserWindow } = require('electron');
+        const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+        if (win) {
+          win.webContents.send('token-store:corrupted', {
+            message: 'Your integration credentials were stored without encryption and have been cleared for security. Please reconnect your integrations.'
+          });
+        }
+      } catch { /* not in Electron context */ }
+      return {};
     }
 
-    // Otherwise, assume it's encrypted base64
     const pwd = getEncryptionKey();
     if (!pwd) {
-      console.warn("[Token Store] Cannot decrypt token store: Encryption key not set.");
+      console.warn("[Token Store] Encryption key unavailable — returning empty store (user may not be logged in yet).");
       return {};
     }
 
@@ -77,6 +92,27 @@ function readStore(): TokenStoreData {
     return JSON.parse(decrypted) as TokenStoreData;
   } catch (err) {
     console.error("[Token Store] Failed to read token store:", err);
+    // Back up the corrupted file so it's not silently lost
+    const storePath = getStorePath();
+    try {
+      const backupPath = storePath + '.corrupted';
+      if (fs.existsSync(storePath)) {
+        fs.copyFileSync(storePath, backupPath);
+        console.warn('[Token Store] Backed up corrupted store to:', backupPath);
+      }
+    } catch (backupErr) {
+      console.error('[Token Store] Failed to back up corrupted store:', backupErr);
+    }
+    // Emit IPC event to notify renderer (only in Electron context)
+    try {
+      const { BrowserWindow } = require('electron');
+      const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+      if (win) {
+        win.webContents.send('token-store:corrupted', {
+          message: 'Your saved integration credentials could not be read and have been backed up. You may need to reconnect your integrations.'
+        });
+      }
+    } catch { /* not in Electron context */ }
     return {};
   }
 }
@@ -95,8 +131,31 @@ function writeStore(data: TokenStoreData): void {
     const raw = JSON.stringify(data, null, 2);
     const pwd = getEncryptionKey();
     
-    const out = pwd ? encryptData(raw, pwd) : raw;
-    fs.writeFileSync(storePath, out, "utf-8");
+    if (!pwd) {
+      console.warn("[Atlas] Cannot write token store: no encryption key available");
+      return; // NEVER write with empty key — prevents credential wipeout
+    }
+    
+    const out = encryptData(raw, pwd);
+    const tmpPath = storePath + '.tmp';
+    fs.writeFileSync(tmpPath, out, "utf-8");
+    fs.renameSync(tmpPath, storePath);
+
+    // Push encrypted credentials to Supabase
+    const emailId = getHashedEmailId();
+    if (emailId) {
+      syncManager.queueDelta({
+        table: "user_secrets",
+        operation: "UPDATE",
+        data: {
+          user_id: emailId,
+          secret_key: "token-store",
+          encrypted_value: encryptData(raw, getCrossDeviceKey() || pwd),
+          updated_at: new Date().toISOString()
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
   } catch (err) {
     console.error("[Token Store] Failed to write token store:", err);
     throw new Error("Failed to save credentials to disk");
@@ -181,4 +240,56 @@ export function isConfigured(provider: ProviderName): boolean {
   const store = readStore();
   const credentials = store[provider];
   return !!credentials && Object.keys(credentials).length > 0;
+}
+
+/**
+ * Sync tokens from cloud
+ */
+export async function syncTokensFromCloud(): Promise<void> {
+  const emailId = getHashedEmailId();
+  const crossKey = getCrossDeviceKey();
+  if (!emailId || !crossKey) return;
+
+  const encryptedBlob = await syncManager.pullSecret(emailId, "token-store");
+  if (!encryptedBlob) return;
+
+  // Prevent race condition if user logged out or switched during await
+  if (getHashedEmailId() !== emailId) return;
+
+  try {
+    const decrypted = decryptData(encryptedBlob, crossKey);
+    const data = JSON.parse(decrypted);
+
+    // Re-encrypt with local encryption key
+    const localPwd = getEncryptionKey();
+    if (!localPwd) return;
+
+    const storePath = getStorePath();
+    const dir = path.dirname(storePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const out = encryptData(JSON.stringify(data, null, 2), localPwd);
+    const tmpPath = storePath + '.tmp';
+    fs.writeFileSync(tmpPath, out, "utf-8");
+    fs.renameSync(tmpPath, storePath);
+    console.log("[Token Store] Successfully synced cross-device tokens.");
+  } catch (err) {
+    console.error("[Token Store] Failed to decrypt pulled tokens. Key mismatch?", err);
+  }
+}
+
+/**
+ * Clear all tokens from disk
+ */
+export function clearAllTokens(): void {
+  const storePath = getStorePath();
+  try {
+    if (fs.existsSync(storePath)) {
+      fs.unlinkSync(storePath);
+    }
+  } catch (err) {
+    console.error("[Token Store] Failed to clear token store:", err);
+  }
 }

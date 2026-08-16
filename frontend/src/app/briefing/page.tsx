@@ -12,6 +12,7 @@ import { useRouter } from "next/navigation";
 import { briefingAPI } from "@/lib/api/briefing";
 import { connectorsAPI } from "@/lib/api/connectors";
 import { useAuthStore } from "@/lib/store/useAuthStore";
+import toast from "react-hot-toast";
 
 // ── Empty State ────────────────────────────────────────────────────────────────
 function EmptyBriefing() {
@@ -21,7 +22,15 @@ function EmptyBriefing() {
     queryFn: connectorsAPI.listConnectors,
   });
 
-  if (connectorsLoading) return null;
+  if (connectorsLoading) {
+    return (
+      <div className="flex flex-col gap-3">
+        {Array.from({ length: 3 }).map((_, i) => (
+          <BriefingCardSkeleton key={i} />
+        ))}
+      </div>
+    );
+  }
 
   const activeConnectors = connectors?.filter((c) => c.status === "active") ?? [];
   const hasConnectors = activeConnectors.length > 0;
@@ -81,69 +90,79 @@ function BriefingError({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-// ── Proactive Actions ──────────────────────────────────────────────────────────
-function ProactiveActions({ items }: { items: any[] }) {
-  if (items.length === 0) return null;
-  const topItem = items[0];
-  if ((topItem.priority_score || 0) < 60) return null; // Only show for important items
-  
-  return (
-    <motion.div 
-      initial={{ opacity: 0, scale: 0.95, y: 10 }}
-      animate={{ opacity: 1, scale: 1, y: 0 }}
-      exit={{ opacity: 0, scale: 0.95, position: "absolute" }}
-      transition={{ delay: 0.3, type: "spring", stiffness: 300, damping: 25 }}
-      className="mb-8 p-5 rounded-2xl border border-white/10 bg-gradient-to-br from-[var(--bg-secondary)]/80 to-[var(--bg-primary)]/40 backdrop-blur-xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] relative overflow-hidden"
-      layout
-    >
-      <div className="absolute inset-0 bg-gradient-to-r from-[var(--accent)]/10 to-transparent opacity-50" />
-      <div className="relative z-10">
-        <h3 className="text-sm font-bold text-[var(--text-primary)] mb-2 flex items-center gap-2">
-          <span className="relative flex h-3 w-3">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--accent)] opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-3 w-3 bg-[var(--accent)]"></span>
-          </span>
-          Proactive Suggestion
-        </h3>
-        <p className="text-sm text-[var(--text-secondary)] mb-4 leading-relaxed">
-          Highly prioritized item: <strong className="text-[var(--text-primary)]">{topItem.title}</strong>. 
-          <br className="hidden sm:block" />
-          {topItem.summary.slice(0, 120)}{topItem.summary.length > 120 ? '...' : ''}
-        </p>
-        {topItem.action_label && topItem.action_url && (
-          <Button 
-            variant="primary" 
-            size="sm" 
-            onClick={() => window.open(topItem.action_url, '_blank')}
-            className="shadow-lg shadow-[var(--accent)]/20 transition-all hover:scale-105"
-          >
-            {topItem.action_label}
-          </Button>
-        )}
-      </div>
-    </motion.div>
-  );
-}
 
 // ── Main Page ─────────────────────────────────────────────────────────────────
 export default function BriefingPage() {
-  const { user } = useAuthStore();
-  const { setBriefing, setLoading, setError, items, isDismissed, dismissItem, isSummarizing } =
-    useBriefingStore();
+  const user = useAuthStore.use.user();
+  const setBriefing = useBriefingStore.use.setBriefing();
+  const setLoading = useBriefingStore.use.setLoading();
+  const setError = useBriefingStore.use.setError();
+  const items = useBriefingStore.use.items();
+  const isDismissed = useBriefingStore.use.isDismissed();
+  const dismissItem = useBriefingStore.use.dismissItem();
+  const isSummarizing = useBriefingStore.use.isSummarizing();
+  const restoreItem = useBriefingStore.use.restoreItem();
 
-  const { data, isLoading, isError, refetch } = useQuery({
+  const handleDone = (item: any) => {
+    // 1. Optimistic remove (dismiss hides it from view)
+    dismissItem(item.id);
+    
+    // 2. Setup undo timeout
+    const timeoutId = setTimeout(() => {
+      connectorsAPI.executeAction(item, 'done');
+    }, 5000);
+
+    // 3. Show undo toast
+    toast(
+      (t) => (
+        <div className="flex items-center gap-3">
+          <span className="text-sm font-medium text-[var(--text-primary)]">Marked as done</span>
+          <Button 
+            variant="ghost" 
+            size="sm" 
+            onClick={() => {
+              clearTimeout(timeoutId);
+              restoreItem(item);
+              toast.dismiss(t.id);
+            }}
+          >
+            Undo
+          </Button>
+        </div>
+      ),
+      {
+        id: item.id, // prevent duplicate toasts for same item
+        duration: 5000,
+        style: {
+          background: 'var(--bg-secondary)',
+          color: 'var(--text-primary)',
+          boxShadow: 'none',
+        }
+      }
+    );
+  };
+
+  const { data, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ["briefing", "daily"],
     queryFn: () => briefingAPI.getDaily({
       onFallback: (fallbackData) => setBriefing(fallbackData)
     }),
-    staleTime: 1000 * 60 * 5,
-    retry: 2,
+    staleTime: 1000 * 60 * 60, // 1 hour
+    refetchOnWindowFocus: false,
+    refetchOnMount: false,
+    refetchOnReconnect: false,
+    refetchInterval: 1000 * 60 * 60,
   });
 
   useEffect(() => {
-    if (isLoading) { setLoading(true); return; }
-    if (isError)   { setError("Failed to load briefing"); return; }
-    if (data)      { setBriefing(data); }
+    setLoading(isLoading);
+    if (isError) {
+      setError("Failed to load briefing");
+      return;
+    }
+    if (data) {
+      setBriefing(data);
+    }
   }, [data, isLoading, isError, setBriefing, setLoading, setError]);
 
   const getGreeting = () => {
@@ -179,7 +198,7 @@ export default function BriefingPage() {
             variant="ghost"
             id="refresh-briefing-btn"
             onClick={() => refetch()}
-            isLoading={isLoading}
+            isLoading={isLoading || isFetching}
             leftIcon={<RefreshCw size={12} />}
             aria-label="Refresh briefing"
           >
@@ -205,12 +224,6 @@ export default function BriefingPage() {
           <p className="text-xs text-[var(--text-muted)]">
             {visibleItems.length} item{visibleItems.length !== 1 ? "s" : ""} for today
           </p>
-          {isSummarizing && (
-            <p className="text-xs text-[var(--accent)] animate-pulse flex items-center gap-2">
-              <RefreshCw size={12} className="animate-spin" />
-              AI is summarizing...
-            </p>
-          )}
         </motion.div>
       )}
 
@@ -226,24 +239,10 @@ export default function BriefingPage() {
       {/* Error State */}
       {isError && <BriefingError onRetry={refetch} />}
 
-      {/* Proactive Actions */}
-      <AnimatePresence>
-        {!isLoading && !isError && visibleItems.length > 0 && visibleItems[0] && (visibleItems[0].priority_score || 0) >= 60 && (
-          <ProactiveActions key="proactive" items={visibleItems} />
-        )}
-      </AnimatePresence>
 
       {/* Briefing Items */}
       {!isLoading && !isError && (
         <div className="relative">
-          {isSummarizing && visibleItems.length > 0 && (
-            <div className="absolute inset-0 z-10 bg-[var(--bg-primary)]/50 backdrop-blur-[1px] flex flex-col items-center justify-center rounded-xl border border-[var(--border)]">
-              <div className="bg-[var(--bg-secondary)] p-4 rounded-xl shadow-lg flex items-center gap-3">
-                <RefreshCw size={16} className="animate-spin text-[var(--accent)]" />
-                <p className="text-sm font-medium text-[var(--text-primary)]">AI is summarizing...</p>
-              </div>
-            </div>
-          )}
           <AnimatePresence mode="popLayout">
             {visibleItems.length === 0 ? (
               <EmptyBriefing key="empty" />
@@ -282,9 +281,7 @@ export default function BriefingPage() {
                       <BriefingCard
                       item={item}
                       index={index}
-                      onAction={(item) => {
-                        dismissItem(item.id);
-                      }}
+                      onDone={(item: any) => handleDone(item)}
                     />
                   </motion.div>
                   ))}

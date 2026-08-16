@@ -4,6 +4,7 @@ import React, { useState, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { Eye, EyeOff, ArrowRight, Mail, Lock, User } from "lucide-react";
+import { Spinner } from "@/components/ui/Spinner";
 import { useAuthStore } from "../../lib/store/useAuthStore";
 import { authAPI } from "../../lib/api/auth";
 import { tokenSyncAPI } from "../../lib/api/token-sync";
@@ -23,9 +24,6 @@ export default function LoginPage() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState(0);
   const [syncText, setSyncText] = useState("");
-  const [otpStep, setOtpStep] = useState(false);
-  const [generatedOtp, setGeneratedOtp] = useState("");
-  const [otpInput, setOtpInput] = useState("");
   const [offlineToast, setOfflineToast] = useState(false);
   const router = useRouter();
   const setUser = useAuthStore((state) => state.setUser);
@@ -35,9 +33,6 @@ export default function LoginPage() {
   const switchMode = useCallback((register: boolean) => {
     setIsRegister(register);
     setError(null);
-    setOtpStep(false);
-    setOtpInput("");
-    setGeneratedOtp("");
   }, []);
 
   const handleLoginSuccess = useCallback(async (user: any) => {
@@ -91,9 +86,9 @@ export default function LoginPage() {
       // Smooth transition UX
       await new Promise(resolve => setTimeout(resolve, 800));
 
-      router.push("/briefing");
+      router.push("/dashboard");
     } catch (e) {
-      router.push("/briefing");
+      router.push("/dashboard");
     }
   }, [setUser, router]);
 
@@ -116,36 +111,9 @@ export default function LoginPage() {
       return;
     }
 
-    if (isRegister && !otpStep) {
-      // Step 1: Send OTP
-      try {
-        const res = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/v1/auth/send-otp`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ email: currentEmail }),
-            signal: AbortSignal.timeout(5000),
-          }
-        );
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Failed to send code");
-        if (data.dev_otp) setGeneratedOtp(data.dev_otp);
-      } catch {
-        // Backend unavailable — generate OTP locally for dev
-        const code = Math.floor(100000 + Math.random() * 900000).toString();
-        setGeneratedOtp(code);
-      }
-      setOtpStep(true);
-      setLoading(false);
-      submittingRef.current = false;
-      return;
-    }
-
-    if (isRegister && otpStep) {
-      // Step 2: Verify OTP then register
-      if (generatedOtp && otpInput !== generatedOtp) {
-        setError("Invalid verification code.");
+    if (isRegister) {
+      if (!/(?=.*[A-Z])(?=.*\d).{8,}/.test(currentPassword)) {
+        setError("Password must be at least 8 characters long and contain at least one uppercase letter and one digit.");
         setLoading(false);
         submittingRef.current = false;
         return;
@@ -167,17 +135,23 @@ export default function LoginPage() {
       // If backend is unreachable, try local auth
       const isNetworkError = !err?.response;
 
-      if (isNetworkError && (window as any).atlasElectron?.localAuth) {
+      if (isNetworkError && (window as any).atlasElectron) {
         try {
-          const localAuth = (window as any).atlasElectron.localAuth;
+          const electron = (window as any).atlasElectron;
           const localUser = isRegister
-            ? await localAuth.register(currentEmail, currentPassword, currentFullName)
-            : await localAuth.login(currentEmail, currentPassword);
+            ? await electron.localAuth.register(currentEmail, currentPassword, currentFullName)
+            : await electron.localAuth.login(currentEmail, currentPassword);
           setUser({ ...localUser, is_active: true, avatar_url: null } as any);
           setOfflineToast(true);
-          router.push("/briefing");
+          router.push("/dashboard");
         } catch (localErr: any) {
-          setError(localErr.message || "Authentication failed. Please check your credentials.");
+          let msg = localErr.message || "Authentication failed.";
+          // Strip Electron IPC prefix
+          if (msg.includes("Error invoking remote method")) {
+            const parts = msg.split("Error:");
+            msg = parts[parts.length - 1].trim();
+          }
+          setError(msg);
         }
       } else if (err?.response?.data?.detail) {
         const detail = err.response.data.detail;
@@ -205,11 +179,23 @@ export default function LoginPage() {
     setError(null);
     setLoading(true);
 
-    const oauthUrl = `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/v1/auth/oauth/google/login/initiate`;
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "https://your-project.supabase.co";
+    let oauthUrl = `${supabaseUrl}/auth/v1/authorize?provider=google`;
     const electron = (window as any).atlasElectron;
 
+    if (electron) {
+      try {
+        const port = await electron.getOAuthPort?.() ?? 19876;
+        oauthUrl += `&redirect_to=${encodeURIComponent(`http://localhost:${port}/oauth/callback`)}`;
+      } catch {
+        oauthUrl += `&redirect_to=${encodeURIComponent(`http://localhost:19876/oauth/callback`)}`;
+      }
+    } else if (typeof window !== "undefined") {
+      oauthUrl += `&redirect_to=${encodeURIComponent(window.location.origin + '/oauth-callback')}`;
+    }
+
     if (electron?.openExternal) {
-      electron.openExternal(oauthUrl);
+      electron.openExternal(oauthUrl).catch(console.error);
     } else {
       window.open(oauthUrl, "_blank");
     }
@@ -226,9 +212,39 @@ export default function LoginPage() {
         if (data.access_token && data.refresh_token) {
           try {
             setTokens(data.access_token, data.refresh_token);
-            const user = await authAPI.getMe();
+            let user;
+            if (electron?.localAuth) {
+              let payload: any = {};
+              try {
+                const parts = data.access_token.split('.');
+                if (parts.length !== 3) throw new Error("Malformed token");
+                const base64Url = parts[1];
+                let base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+                const pad = base64.length % 4;
+                if (pad) {
+                  base64 += '='.repeat(4 - pad);
+                }
+                const payloadStr = window.atob(base64);
+                payload = JSON.parse(decodeURIComponent(payloadStr.split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join('')));
+                if (!payload || typeof payload !== 'object') throw new Error("Invalid token payload structure");
+              } catch (err) {
+                throw new Error("Invalid JWT token format");
+              }
+              
+              const email = payload.email || payload.user_metadata?.email;
+              const fullName = payload.user_metadata?.full_name || payload.name || "Google User";
+              const sub = payload.sub;
+              
+              if (typeof email !== 'string' || typeof sub !== 'string') {
+                throw new Error("Incomplete token payload");
+              }
+              
+              user = await electron.localAuth.loginWithGoogle(email, fullName, sub);
+            } else {
+              user = await authAPI.getMe();
+            }
             handleLoginSuccess(user);
-          } catch {
+          } catch (err) {
             setError("Google sign-in failed. Please try again.");
             setLoading(false);
           }
@@ -285,7 +301,7 @@ export default function LoginPage() {
           animate={{ opacity: 1, scale: 1 }}
           transition={{ delay: 0.1 }}
         >
-          <div className="w-10 h-10 rounded-2xl bg-white flex items-center justify-center shadow-lg">
+          <div className="w-10 h-10 rounded-2xl bg-white flex items-center justify-center">
             <img src="/logo.png" alt="Atlas" className="w-7 h-7" />
           </div>
           <span className="text-xl font-bold text-white tracking-tight">Atlas</span>
@@ -293,7 +309,7 @@ export default function LoginPage() {
 
         {/* Card */}
         <div
-          className="rounded-2xl border border-white/[0.08] p-8 relative overflow-hidden"
+          className="rounded-2xl p-8 relative overflow-hidden"
           style={{
             background: "rgba(17, 17, 19, 0.8)",
             backdropFilter: "blur(20px)",
@@ -310,7 +326,7 @@ export default function LoginPage() {
               >
                 <div className="w-full max-w-[240px] space-y-6">
                   <div className="flex flex-col items-center justify-center gap-4">
-                    <div className="w-12 h-12 rounded-2xl bg-white/10 flex items-center justify-center shadow-lg animate-pulse border border-white/10">
+                    <div className="w-12 h-12 rounded-2xl bg-white/10 flex items-center justify-center animate-pulse">
                       <img src="/logo.png" alt="Atlas" className="w-6 h-6 opacity-80" />
                     </div>
                     <div className="text-center">
@@ -339,7 +355,7 @@ export default function LoginPage() {
           {/* Tab switcher */}
           <div
             className="flex p-1 rounded-xl mb-8"
-            style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.06)" }}
+            style={{ background: "rgba(255,255,255,0.04)", border: "none" }}
           >
             {["Sign In", "Sign Up"].map((tab, i) => (
               <button
@@ -350,7 +366,7 @@ export default function LoginPage() {
                 style={{
                   background: (i === 1) === isRegister ? "rgba(255, 255, 255, 0.1)" : "transparent",
                   color: (i === 1) === isRegister ? "#ffffff" : "rgba(255,255,255,0.4)",
-                  boxShadow: (i === 1) === isRegister ? "0 0 12px rgba(255, 255, 255, 0.05)" : "none",
+                  boxShadow: "none",
                 }}
               >
                 {tab}
@@ -370,7 +386,7 @@ export default function LoginPage() {
                 className="mb-5 p-3 rounded-xl text-sm"
                 style={{
                   background: "rgba(239, 68, 68, 0.08)",
-                  border: "1px solid rgba(239, 68, 68, 0.2)",
+                  border: "none",
                   color: "#f87171",
                 }}
               >
@@ -381,15 +397,74 @@ export default function LoginPage() {
 
           <form onSubmit={handleSubmit} className="space-y-4">
             {/* Full Name (register only) */}
+            {/* Email */}
+            <div>
+              <label className="block text-xs font-medium mb-1.5" style={{ color: "rgba(255,255,255,0.5)" }}>
+                Email Address
+              </label>
+              <div className="relative">
+                <Mail size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2" style={{ color: "rgba(255,255,255,0.3)" }} />
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full pl-10 pr-4 py-3 rounded-xl text-sm text-white placeholder-white/20 transition-all duration-200 outline-none"
+                  style={{
+                    background: "rgba(255,255,255,0.04)",
+                    border: "none",
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Password */}
+            <div>
+              <label className="block text-xs font-medium mb-1.5" style={{ color: "rgba(255,255,255,0.5)" }}>
+                Password
+              </label>
+              <div className="relative">
+                <Lock size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2" style={{ color: "rgba(255,255,255,0.3)" }} />
+                <input
+                  type={showPassword ? "text" : "password"}
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full pl-10 pr-11 py-3 rounded-xl text-sm text-white placeholder-white/20 transition-all duration-200 outline-none"
+                  style={{
+                    background: "rgba(255,255,255,0.04)",
+                    border: "none",
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 transition-colors"
+                  style={{ color: "rgba(255,255,255,0.3)" }}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                >
+                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+              {isRegister && (
+                <p className="mt-1.5 text-[11px]" style={{ color: "rgba(255,255,255,0.25)" }}>
+                  Min 8 characters, one uppercase, one digit.
+                </p>
+              )}
+            </div>
+            
+            {/* Full Name (register only) */}
             <AnimatePresence>
-              {isRegister && !otpStep && (
+              {isRegister && (
                 <motion.div
                   initial={{ opacity: 0, height: 0 }}
                   animate={{ opacity: 1, height: "auto" }}
                   exit={{ opacity: 0, height: 0 }}
                   transition={{ type: "spring", stiffness: 400, damping: 30 }}
                 >
-                  <label className="block text-xs font-medium mb-1.5" style={{ color: "rgba(255,255,255,0.5)" }}>
+                  <label className="block text-xs font-medium mt-4 mb-1.5" style={{ color: "rgba(255,255,255,0.5)" }}>
                     Full Name
                   </label>
                   <div className="relative">
@@ -402,110 +477,13 @@ export default function LoginPage() {
                       className="w-full pl-10 pr-4 py-3 rounded-xl text-sm text-white placeholder-white/20 transition-all duration-200 outline-none"
                       style={{
                         background: "rgba(255,255,255,0.04)",
-                        border: "1px solid rgba(255,255,255,0.08)",
+                        border: "none",
                       }}
                     />
                   </div>
                 </motion.div>
               )}
             </AnimatePresence>
-
-            {/* Email */}
-            {!otpStep && (
-              <div>
-                <label className="block text-xs font-medium mb-1.5" style={{ color: "rgba(255,255,255,0.5)" }}>
-                  Email Address
-                </label>
-                <div className="relative">
-                  <Mail size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2" style={{ color: "rgba(255,255,255,0.3)" }} />
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    className="w-full pl-10 pr-4 py-3 rounded-xl text-sm text-white placeholder-white/20 transition-all duration-200 outline-none"
-                    style={{
-                      background: "rgba(255,255,255,0.04)",
-                      border: "1px solid rgba(255,255,255,0.08)",
-                    }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {/* Password */}
-            {!otpStep && (
-              <div>
-                <label className="block text-xs font-medium mb-1.5" style={{ color: "rgba(255,255,255,0.5)" }}>
-                  Password
-                </label>
-                <div className="relative">
-                  <Lock size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2" style={{ color: "rgba(255,255,255,0.3)" }} />
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full pl-10 pr-11 py-3 rounded-xl text-sm text-white placeholder-white/20 transition-all duration-200 outline-none"
-                    style={{
-                      background: "rgba(255,255,255,0.04)",
-                      border: "1px solid rgba(255,255,255,0.08)",
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3.5 top-1/2 -translate-y-1/2 transition-colors"
-                    style={{ color: "rgba(255,255,255,0.3)" }}
-                    aria-label={showPassword ? "Hide password" : "Show password"}
-                  >
-                    {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                </div>
-                {isRegister && (
-                  <p className="mt-1.5 text-[11px]" style={{ color: "rgba(255,255,255,0.25)" }}>
-                    Min 8 characters, one uppercase, one digit.
-                  </p>
-                )}
-              </div>
-            )}
-
-
-            {/* OTP Verification Step */}
-            {isRegister && otpStep && (
-              <motion.div
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: "auto" }}
-                transition={{ type: "spring", stiffness: 400, damping: 30 }}
-              >
-                <div className="p-3 rounded-xl mb-4" style={{ background: "rgba(255, 255, 255, 0.05)", border: "1px solid rgba(255, 255, 255, 0.1)" }}>
-                  <p className="text-xs text-white/70 mb-1 font-medium">Verification Code</p>
-                  {generatedOtp ? (
-                    <>
-                      <p className="text-[11px] text-white/50">Dev mode code: <span className="font-mono text-white/90 select-all">{generatedOtp}</span></p>
-                      <p className="text-[10px] text-white/30 mt-1">In production, this would be sent to your email.</p>
-                    </>
-                  ) : (
-                    <p className="text-[11px] text-white/50">A 6-digit code has been sent to <span className="text-white/90">{email}</span></p>
-                  )}
-                </div>
-                <label className="block text-xs font-medium mb-1.5" style={{ color: "rgba(255,255,255,0.5)" }}>
-                  Enter 6-digit code
-                </label>
-                <input
-                  type="text"
-                  maxLength={6}
-                  value={otpInput}
-                  onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  placeholder="000000"
-                  className="w-full px-4 py-3 rounded-xl text-sm text-white text-center font-mono tracking-[0.5em] placeholder-white/20 outline-none"
-                  style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)" }}
-                  autoFocus
-                />
-              </motion.div>
-            )}
 
             {/* Submit button */}
             <motion.button
@@ -515,14 +493,14 @@ export default function LoginPage() {
               className="w-full flex items-center justify-center gap-2 py-3 rounded-xl text-sm font-semibold text-[#09090b] mt-6 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
               style={{
                 background: "#e4e4e7",
-                boxShadow: loading ? "none" : "0 0 24px rgba(255, 255, 255, 0.1), 0 4px 16px rgba(0,0,0,0.3)",
+                boxShadow: "none",
               }}
             >
               {loading ? (
-                <span className="w-4 h-4 border-2 border-[#09090b]/30 border-t-[#09090b] rounded-full animate-spin" />
+              <Spinner size="sm" className="border-[#09090b]/40 border-t-[#09090b]" />
               ) : (
                 <>
-                  {isRegister ? (otpStep ? "Verify & Create Account" : "Send Verification Code") : "Continue"}
+                  {isRegister ? "Create Account" : "Continue"}
                   <ArrowRight size={15} />
                 </>
               )}
@@ -531,9 +509,9 @@ export default function LoginPage() {
 
           {/* Separator */}
           <div className="my-6 flex items-center justify-between">
-            <span className="w-1/5 border-b border-white/[0.08]"></span>
+            <span className="w-1/5"></span>
             <span className="text-[11px] font-medium uppercase text-white/30 tracking-widest">or</span>
-            <span className="w-1/5 border-b border-white/[0.08]"></span>
+            <span className="w-1/5"></span>
           </div>
 
           {/* Google Login Button */}
@@ -544,7 +522,7 @@ export default function LoginPage() {
             className="w-full flex items-center justify-center gap-3 py-3 rounded-xl text-sm font-medium transition-all duration-200 disabled:opacity-50"
             style={{
               background: "rgba(255,255,255,0.04)",
-              border: "1px solid rgba(255,255,255,0.08)",
+              border: "none",
               color: "rgba(255,255,255,0.8)",
             }}
             onMouseOver={(e) => { if (!loading) e.currentTarget.style.background = "rgba(255,255,255,0.08)"; }}
@@ -562,7 +540,7 @@ export default function LoginPage() {
 
         {/* Version tag */}
         <p className="mt-6 text-center text-[11px]" style={{ color: "rgba(255,255,255,0.15)" }}>
-          Atlas v0.1.0 · Beta
+          Atlas v0.1.0 (beta)
         </p>
       </motion.div>
 

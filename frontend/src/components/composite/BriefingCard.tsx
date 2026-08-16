@@ -1,14 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { formatDistanceToNow } from "date-fns";
+import { useRouter } from "next/navigation";
 import {
-  Mail, GitPullRequest, AlertCircle, Calendar, FileText, CheckSquare,
-  ChevronDown, ChevronUp, Check, ExternalLink,
+  FileText, AlertCircle, ChevronUp, ChevronDown, Check, ExternalLink, MessageSquare
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/utils";
+import { AgentDesignSystemShell } from "@/components/ui/AgentDesignSystemShell";
+import { 
+  GmailLogo, GitHubLogo, GoogleLogo, GoogleTasksLogo, 
+  SlackLogo, NotionLogo, LocalFilesLogo, JiraLogo, LinearLogo 
+} from "@/components/icons/ProviderLogos";
 
 export interface BriefingItemData {
   id: string;
@@ -26,21 +31,25 @@ export interface BriefingItemData {
 interface BriefingCardProps {
   item: BriefingItemData;
   index: number;
-  onAction?: (item: BriefingItemData) => void;
+  onDone?: (item: BriefingItemData) => void;
   onExpand?: (item: BriefingItemData) => void;
 }
 
-const typeConfig: Record<
-  BriefingItemData["type"],
-  { icon: React.ReactNode; color: string; bgColor: string }
-> = {
-  email:    { icon: <Mail size={16} />,           color: "text-[#EA4335]",   bgColor: "bg-[#EA4335]/10" },
-  pr:       { icon: <GitPullRequest size={16} />, color: "text-[#181717] dark:text-white", bgColor: "bg-white/10" },
-  issue:    { icon: <AlertCircle size={16} />,    color: "text-[#181717] dark:text-white", bgColor: "bg-white/10" },
-  calendar: { icon: <Calendar size={16} />,       color: "text-[#4285F4]",  bgColor: "bg-[#4285F4]/10" },
-  document: { icon: <FileText size={16} />,       color: "text-[#000000] dark:text-white",  bgColor: "bg-white/10" },
-  task:     { icon: <CheckSquare size={16} />,    color: "text-[#E01E5A]", bgColor: "bg-[#E01E5A]/10" },
-};
+function getProviderLogo(source: string, type: string) {
+  const s = source.toLowerCase();
+  if (s.includes("gmail") || type === "email") return <GmailLogo size={16} />;
+  if (s.includes("github") || type === "pr" || type === "issue") return <GitHubLogo size={16} className="text-[#181717] dark:text-white" />;
+  if (s.includes("slack")) return <SlackLogo size={16} />;
+  if (s.includes("notion")) return <NotionLogo size={16} className="text-[#000000] dark:text-white" />;
+  if (s.includes("calendar")) return <GoogleLogo size={16} />;
+  if (s.includes("tasks") || type === "task") return <GoogleTasksLogo size={16} />;
+  if (s.includes("filesystem") || s.includes("local")) return <LocalFilesLogo size={16} className="text-amber-400" />;
+  if (s.includes("jira")) return <JiraLogo size={16} />;
+  if (s.includes("linear")) return <LinearLogo size={16} />;
+  
+  if (type === "document") return <FileText size={16} className="text-[var(--text-secondary)]" />;
+  return <AlertCircle size={16} className="text-[var(--text-secondary)]" />;
+}
 
 function getActionUrl(item: BriefingItemData): string | null {
   const meta = item.metadata || {};
@@ -52,11 +61,7 @@ function getActionUrl(item: BriefingItemData): string | null {
       if (msgId) return `https://mail.google.com/mail/u/0/#inbox/${String(msgId)}`;
       return "https://mail.google.com";
     }
-    case "pr": {
-      const url = meta.url;
-      if (url) return String(url);
-      return null;
-    }
+    case "pr":
     case "issue": {
       const url = meta.url;
       if (url) return String(url);
@@ -89,11 +94,17 @@ function getActionLabel(item: BriefingItemData): string {
   }
 }
 
-export function BriefingCard({ item, index, onAction }: BriefingCardProps) {
+export function BriefingCard({ item, index, onDone }: BriefingCardProps) {
+  const router = useRouter();
   const [expanded, setExpanded] = useState(false);
-  const [completed, setCompleted] = useState(false);
-  const config = typeConfig[item.type] ?? typeConfig.task;
+  const [isMounted, setIsMounted] = useState(false);
+  
+  useEffect(() => {
+    setIsMounted(true);
+  }, []);
+
   const timeAgo = (() => {
+    if (!isMounted) return "";
     try {
       return formatDistanceToNow(new Date(item.timestamp), { addSuffix: true });
     } catch {
@@ -102,192 +113,190 @@ export function BriefingCard({ item, index, onAction }: BriefingCardProps) {
   })();
   const actionUrl = getActionUrl(item);
 
-  if (completed) {
-    return (
-      <motion.div
-        className="p-3 rounded-2xl bg-[var(--bg-secondary)] border border-[var(--border-default)] opacity-50"
-        initial={{ opacity: 1, height: "auto" }}
-        animate={{ opacity: 0.4, height: "auto" }}
-        exit={{ opacity: 0, height: 0 }}
-        transition={{ duration: 0.3 }}
-      >
-        <div className="flex items-center gap-3">
-          <div className="w-5 h-5 rounded-full bg-white/10 border-2 border-white/40 flex items-center justify-center">
-            <Check size={10} className="text-white/70" />
-          </div>
-          <span className="text-sm text-[var(--text-muted)] line-through">{item.title}</span>
-        </div>
-      </motion.div>
-    );
-  }
-
   return (
-    <motion.div
-      className="briefing-card group"
-      initial={{ opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{
-        delay: index * 0.06,
-        type: "spring",
-        stiffness: 400,
-        damping: 30,
-      }}
+    <AgentDesignSystemShell
+      className="p-5"
+      initial={{ opacity: 0, scale: 0.98, y: 15 }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      transition={{ delay: index * 0.05, type: "spring", stiffness: 400, damping: 30 }}
+      exit={{ opacity: 0, y: -10, scale: 0.98 }}
+      layout
       role="article"
       aria-label={`${item.type} from ${item.source}: ${item.title}`}
     >
       {/* Header: icon + source + time */}
-      <div className="flex items-center gap-2 mb-2.5">
-        <span className={config.color}>
-          {config.icon}
-        </span>
-        <span className="text-[12px] font-medium text-white/50">
-          {item.source === "gmail" ? "Google Workspace" : item.source === "github" ? "GitHub" : item.source === "calendar" ? "Google Workspace" : item.source === "tasks" ? "Google Workspace" : item.source === "slack" ? "Slack" : item.source === "notion" ? "Notion" : item.source === "filesystem" ? "Local Files" : item.source?.charAt(0).toUpperCase() + item.source?.slice(1)}
-        </span>
-        {item.type === "email" && !!item.metadata?.sender && (
-          <>
-            <span className="text-white/20">·</span>
-            <span className="text-[12px] text-white/40">{String(item.metadata.sender).split('<')[0].trim()}</span>
-          </>
-        )}
-        {(item.type === "pr" || item.type === "issue") && !!item.metadata?.repo && (
-          <>
-            <span className="text-white/20">·</span>
-            <span className="text-[12px] text-white/40">{String(item.metadata.repo)}</span>
-          </>
-        )}
-        <span className="text-[11px] text-white/25 ml-auto">{timeAgo}</span>
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          <div className="flex items-center justify-center shrink-0">
+            {getProviderLogo(item.source, item.type)}
+          </div>
+          <span className="text-sm font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+            {item.source === "gmail" ? "Google Workspace" : item.source === "github" ? "GitHub" : item.source === "calendar" ? "Google Workspace" : item.source === "tasks" ? "Google Workspace" : item.source === "slack" ? "Slack" : item.source === "notion" ? "Notion" : item.source === "filesystem" ? "Local Files" : (item.source ? item.source.charAt(0).toUpperCase() + item.source.slice(1) : "Unknown")}
+          </span>
+        </div>
+        <span className="text-xs text-[var(--text-muted)] font-medium">{timeAgo}</span>
       </div>
 
-      {/* Title */}
-      <h3 className="text-[14px] font-medium text-white/90 leading-snug mb-1.5 line-clamp-2">
+      <h3 className="text-base font-semibold text-[var(--text-primary)] leading-snug line-clamp-2 mb-2">
         {item.title}
       </h3>
 
+      {/* Meta context (e.g. sender, repo) */}
+      {(item.type === "email" && !!item.metadata?.sender) || ((item.type === "pr" || item.type === "issue") && !!item.metadata?.repo) ? (
+        <div className="flex items-center gap-2 mb-2">
+            {item.type === "email" && !!item.metadata?.sender && (
+              <span className="text-[12px] font-medium text-[var(--text-secondary)] bg-[var(--bg-tertiary)] px-2 py-0.5 rounded-md">
+                From: {String(item.metadata.sender).split('<')[0].trim()}
+              </span>
+            )}
+            {(item.type === "pr" || item.type === "issue") && !!item.metadata?.repo && (
+              <span className="text-[12px] font-medium text-[var(--text-secondary)] bg-[var(--bg-tertiary)] px-2 py-0.5 rounded-md">
+                Repo: {String(item.metadata.repo)}
+              </span>
+            )}
+          </div>
+        ) : null}
+
       {/* Summary */}
       <p className={cn(
-        "text-[12px] text-white/45 leading-relaxed mb-3",
-        !expanded && "line-clamp-2"
-      )}>
-        {item.summary}
-      </p>
+        "text-[14px] text-[var(--text-secondary)] leading-relaxed mb-4",
+          !expanded && "line-clamp-2"
+        )}>
+          {item.summary}
+        </p>
 
-      <AnimatePresence>
-        {expanded && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ type: "spring", stiffness: 400, damping: 30 }}
-            className="mb-3 overflow-hidden"
+        <AnimatePresence>
+          {expanded && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ type: "spring", stiffness: 400, damping: 30 }}
+              className="mb-4 overflow-hidden"
+            >
+            <div className="p-4 rounded-xl bg-[var(--bg-tertiary)]/50 space-y-3 backdrop-blur-sm">
+                {item.type === "email" && (
+                  <div className="space-y-2">
+                    {!!item.metadata?.subject && (
+                      <div className="text-sm">
+                        <span className="text-[var(--text-muted)]">Subject: </span>
+                        <span className="text-[var(--text-primary)] font-medium">{String(item.metadata.subject)}</span>
+                      </div>
+                    )}
+                    {!!item.metadata?.sender && (
+                      <div className="text-sm">
+                        <span className="text-[var(--text-muted)]">From: </span>
+                        <span className="text-[var(--text-secondary)]">
+                          {item.metadata.sender_name ? `${String(item.metadata.sender_name)} <${String(item.metadata.sender)}>` : String(item.metadata.sender)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="text-sm text-[var(--text-secondary)] leading-relaxed whitespace-pre-line pt-3 mt-3">
+                      {item.summary.split("\n").slice(0, 8).join("\n") || item.title}
+                    </div>
+                  </div>
+                )}
+
+                {(item.type === "pr" || item.type === "issue") && (
+                  <div className="space-y-2">
+                    {!!item.metadata?.repo && (
+                      <div className="text-sm">
+                        <span className="text-[var(--text-muted)]">Repository: </span>
+                        <span className="text-[var(--text-secondary)] font-medium">{String(item.metadata.repo)}</span>
+                      </div>
+                    )}
+                    {!!item.metadata?.pr_number && (
+                      <div className="text-sm text-[var(--text-muted)]">Pull Request #{String(item.metadata.pr_number)}</div>
+                    )}
+                    {!!item.metadata?.issue_number && (
+                      <div className="text-sm text-[var(--text-muted)]">Issue #{String(item.metadata.issue_number)}</div>
+                    )}
+                    <div className="text-sm text-[var(--text-secondary)] leading-relaxed whitespace-pre-line pt-3 mt-3">
+                      {item.summary}
+                    </div>
+                  </div>
+                )}
+
+                {item.type === "calendar" && (
+                  <div className="space-y-2">
+                    {!!item.metadata?.attendees && Array.isArray(item.metadata.attendees) && (item.metadata.attendees as string[]).length > 0 && (
+                      <div className="text-sm">
+                        <span className="text-[var(--text-muted)]">Attendees: </span>
+                        <span className="text-[var(--text-secondary)]">{(item.metadata.attendees as string[]).slice(0, 5).join(", ")}</span>
+                      </div>
+                    )}
+                    <div className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                      {item.summary}
+                    </div>
+                  </div>
+                )}
+
+                {!["email", "pr", "issue", "calendar"].includes(item.type) && (
+                  <div className="text-sm text-[var(--text-secondary)] leading-relaxed">
+                    {item.summary}
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+      <div className="flex items-center gap-3">
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => {
+              onDone?.(item);
+            }}
+            leftIcon={<Check size={14} />}
+            className="hover:-translate-y-0.5 transition-all"
+            aria-label={`Mark "${item.title}" as completed`}
           >
-            <div className="p-3 rounded-xl bg-white/[0.02] border border-white/[0.06] space-y-3">
-              {item.type === "email" && (
-                <div className="space-y-2">
-                  {!!item.metadata?.subject && (
-                    <div className="text-xs">
-                      <span className="text-[var(--text-muted)]">Subject: </span>
-                      <span className="text-[var(--text-primary)] font-medium">{String(item.metadata.subject)}</span>
-                    </div>
-                  )}
-                  {!!item.metadata?.sender && (
-                    <div className="text-xs">
-                      <span className="text-[var(--text-muted)]">From: </span>
-                      <span className="text-[var(--text-secondary)]">
-                        {item.metadata.sender_name ? `${String(item.metadata.sender_name)} <${String(item.metadata.sender)}>` : String(item.metadata.sender)}
-                      </span>
-                    </div>
-                  )}
-                  <div className="text-xs text-[var(--text-secondary)] leading-relaxed whitespace-pre-line border-t border-white/[0.06] pt-2 mt-2">
-                    {item.summary.split("\n").slice(0, 6).join("\n") || item.title}
-                  </div>
-                </div>
-              )}
+            Done
+          </Button>
 
-              {(item.type === "pr" || item.type === "issue") && (
-                <div className="space-y-2">
-                  {!!item.metadata?.repo && (
-                    <div className="text-xs">
-                      <span className="text-[var(--text-muted)]">Repository: </span>
-                      <span className="text-[var(--text-secondary)] font-medium">{String(item.metadata.repo)}</span>
-                    </div>
-                  )}
-                  {!!item.metadata?.pr_number && (
-                    <div className="text-xs text-[var(--text-muted)]">Pull Request #{String(item.metadata.pr_number)}</div>
-                  )}
-                  {!!item.metadata?.issue_number && (
-                    <div className="text-xs text-[var(--text-muted)]">Issue #{String(item.metadata.issue_number)}</div>
-                  )}
-                  <div className="text-xs text-[var(--text-secondary)] leading-relaxed whitespace-pre-line border-t border-white/[0.06] pt-2 mt-2">
-                    {item.summary}
-                  </div>
-                </div>
-              )}
+          {item.type === "email" && (
+            <Button
+              size="sm"
+              variant="secondary"
+              leftIcon={<MessageSquare size={14} />}
+              onClick={() => {
+                const subject = item.metadata?.subject || item.title;
+                const sender = item.metadata?.sender_name || item.metadata?.sender || item.source;
+                const msg = `Draft a reply to the email "${subject}" from ${sender}`;
+                router.push(`/chat?q=${encodeURIComponent(msg)}`);
+              }}
+              className="hover:-translate-y-0.5 transition-all"
+            >
+              Reply
+            </Button>
+          )}
 
-              {item.type === "calendar" && (
-                <div className="space-y-2">
-                  {!!item.metadata?.attendees && Array.isArray(item.metadata.attendees) && (item.metadata.attendees as string[]).length > 0 && (
-                    <div className="text-xs">
-                      <span className="text-[var(--text-muted)]">Attendees: </span>
-                      <span className="text-[var(--text-secondary)]">{(item.metadata.attendees as string[]).slice(0, 5).join(", ")}</span>
-                    </div>
-                  )}
-                  <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                    {item.summary}
-                  </div>
-                </div>
-              )}
+          {actionUrl && item.type !== "email" && (
+            <Button
+              size="sm"
+              variant="secondary"
+              leftIcon={<ExternalLink size={14} />}
+              onClick={() => window.open(actionUrl, "_blank")}
+              className="hover:-translate-y-0.5 transition-all"
+            >
+              {getActionLabel(item)}
+            </Button>
+          )}
 
-              {!["email", "pr", "issue", "calendar"].includes(item.type) && (
-                <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                  {item.summary}
-                </div>
-              )}
+          <div className="flex-1" />
 
-              {actionUrl && (
-                <a
-                  href={actionUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium
-                             text-[var(--accent)] bg-white/[0.02]
-                             hover:bg-[var(--accent)]/10 border border-white/[0.06] transition-colors"
-                >
-                  <ExternalLink size={12} />
-                  {getActionLabel(item)}
-                </a>
-              )}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <div className="flex items-center gap-2">
-        <Button
-          size="sm"
-          variant="ghost"
-          id={`expand-${item.id}`}
-          onClick={() => setExpanded(!expanded)}
-          rightIcon={expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-          aria-label={expanded ? "Collapse details" : "Expand details"}
-        >
-          {expanded ? "Less" : "Details"}
-        </Button>
-
-        <button
-          onClick={() => {
-            setCompleted(true);
-            onAction?.(item);
-          }}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium
-                     text-[var(--text-secondary)] hover:text-white hover:bg-white/10
-                     border border-[var(--border-default)] hover:border-white/30
-                     transition-all duration-150"
-          aria-label={`Mark "${item.title}" as completed`}
-        >
-          <Check size={12} />
-          Done
-        </button>
-      </div>
-    </motion.div>
+          <Button
+            size="sm"
+            variant="ghost"
+            id={`expand-${item.id}`}
+            onClick={() => setExpanded(!expanded)}
+            rightIcon={expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            aria-label={expanded ? "Collapse details" : "Expand details"}
+          >
+            {expanded ? "Less" : "Details"}
+          </Button>
+        </div>
+    </AgentDesignSystemShell>
   );
 }

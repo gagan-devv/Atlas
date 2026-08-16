@@ -6,6 +6,7 @@
 interface AtlasLocalAuthAPI {
   login: (email: string, password: string) => Promise<AtlasLocalUser>;
   register: (email: string, password: string, fullName?: string) => Promise<AtlasLocalUser>;
+  loginWithGoogle: (email: string, fullName: string, sub: string) => Promise<AtlasLocalUser>;
   logout: () => Promise<void>;
   getCurrentUser: () => Promise<AtlasLocalUser | null>;
   updateProfile: (data: { full_name?: string; email?: string }) => Promise<AtlasLocalUser>;
@@ -36,12 +37,27 @@ interface AtlasElectronAPI {
   setTheme: (theme: "dark" | "light") => Promise<void>;
   selectDirectory: () => Promise<string[]>;
   parseFile: (filePath: string) => Promise<{ type: 'text' | 'image', content: string, mimeType?: string, filename: string }>;
+  windowMinimize: () => Promise<void>;
+  windowMaximize: () => Promise<void>;
+  windowClose: () => Promise<void>;
+  onWindowMaximized: (callback: () => void) => () => void;
+  onWindowUnmaximized: (callback: () => void) => () => void;
   onToggleCommandBar: (callback: () => void) => () => void;
   checkOllamaHealth: () => Promise<{ available: boolean; models?: string[] }>;
+  verifyOllamaInference: () => Promise<boolean>;
+  checkOllamaInstalled: () => Promise<boolean>;
+  startOllama: () => Promise<void>;
+  installOllama: () => Promise<void>;
   sendChatMessage: (messages: Array<{ role: string; content: string }>, model?: string) => Promise<void>;
   onChatStream: (callback: (token: string) => void) => () => void;
   onChatStreamEnd: (callback: () => void) => () => void;
   generateEmbedding: (text: string, model?: string) => Promise<number[]>;
+  mcpGetStatus: () => Promise<Array<{ name: string; status: string; restartCount: number; lastError?: string }>>;
+  mcpStartServer: (name: string) => Promise<void>;
+  mcpStopServer: (name: string) => Promise<void>;
+  mcpCallTool: (server: string, tool: string, params: Record<string, unknown>) => Promise<any>;
+  mcpListTools: (server: string) => Promise<Array<{ name: string; description: string }>>;
+
   executeWorkflow: (prompt: string, conversationId?: string) => Promise<void>;
   approveAction: (executionId: string) => Promise<void>;
   rejectAction: (executionId: string) => Promise<void>;
