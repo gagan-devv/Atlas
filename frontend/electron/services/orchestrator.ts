@@ -27,6 +27,9 @@ import {
   getConversationHistory,
   saveToolExecution,
   Message,
+  saveWorkflowCheckpoint,
+  deleteWorkflowCheckpoint,
+  getAllWorkflowCheckpoints
 } from "./local-store";
 import { initRAGStore, searchContext, storeContext } from "./memory-rag";
 
@@ -383,6 +386,70 @@ export class Orchestrator {
     }, 60_000);
   }
 
+
+  public async recoverCheckpoints(mainWindow: BrowserWindow): Promise<void> {
+    initDB();
+    const checkpoints = getAllWorkflowCheckpoints();
+    for (const cp of checkpoints) {
+      console.log(`[Orchestrator] Recovering workflow for conversation: ${cp.conversationId}`);
+      const state = cp.state as WorkflowState;
+      
+      // If it was waiting for approval, we can restore it to pending approvals
+      if (state.requiresApproval && !state.approved && state.draft) {
+        this.safeSend(mainWindow, "workflow-draft-ready", {
+          conversationId: state.conversationId,
+          draft: state.draft
+        });
+        
+        // Setup pending approval promise without blocking the loop
+        new Promise<boolean>((resolve) => {
+          this.pendingApprovals.set(state.draft!.executionId, {
+            executionId: state.draft!.executionId,
+            conversationId: state.conversationId,
+            state,
+            resolve,
+            createdAt: Date.now()
+          });
+        }).then(async (approved) => {
+          if (approved) {
+            state.approved = true;
+            saveWorkflowCheckpoint(state.conversationId, state);
+            try {
+               await this.executeNode(state, mainWindow);
+               await this.responseNode(state, mainWindow);
+               if (state.response) {
+                 saveMessage(state.conversationId, "assistant", state.response);
+                 storeContext(`User: ${state.input}\nAtlas: ${state.response}`);
+               }
+               deleteWorkflowCheckpoint(state.conversationId);
+               this.safeSend(mainWindow, "workflow-complete", {
+                 conversationId: state.conversationId,
+                 response: state.response,
+                 intent: state.intent,
+                 toolCalls: state.toolCalls,
+                 results: [],
+                 error: undefined,
+                 cancelled: false
+               });
+            } catch (err) {
+              console.error("[Orchestrator] Error completing recovered workflow:", err);
+            }
+          } else {
+            // User rejected or TTL expired
+            this.safeSend(mainWindow, "workflow-complete", {
+              conversationId: state.conversationId,
+              cancelled: true
+            });
+            deleteWorkflowCheckpoint(state.conversationId);
+          }
+        });
+      } else {
+        // If it was in some other state, we can either resume from scratch or just delete the checkpoint for safety
+        deleteWorkflowCheckpoint(state.conversationId);
+      }
+    }
+  }
+
   /** Release resources — call on app shutdown. */
   destroy(): void {
     if (this.approvalCleanupInterval) {
@@ -485,6 +552,7 @@ export class Orchestrator {
             await this.actionNode(state, mainWindow);
             if (state.requiresApproval) {
               await this.draftNode(state, mainWindow);
+saveWorkflowCheckpoint(state.conversationId, state);
               const approved = await this.approvalNode(state, mainWindow);
               if (approved) {
                 await this.executeNode(state, mainWindow);
@@ -525,7 +593,13 @@ export class Orchestrator {
         }
         lastIntent = state.intent;
 
-      } catch (error) {
+      } catch (error: any) {
+        if (error.name === 'AbortError' || error.message?.includes('aborted')) {
+          console.log("[Orchestrator] Workflow aborted by user");
+          isCancelled = true;
+          break;
+        }
+        
         if (error instanceof MissingArgumentError) {
           const clarificationMsg = `I need a bit more info before I can do that: ${error.message}`;
           combinedResponse += (combinedResponse ? "\n\n" : "") + clarificationMsg;
@@ -782,23 +856,36 @@ export class Orchestrator {
       let attempts = 0;
       let evalContext = "";
 
-      while (!evaluationPass && attempts < 2) {
+      while (!evaluationPass && attempts < 3) {
         this.safeSend(mainWindow, "workflow-stream", {
           conversationId: state.conversationId,
           role: "assistant",
           content: attempts === 0 ? "\n*Drafting action...*" : "\n*Self-correcting draft...*"
         });
 
-        fields = await this.generateDraft(actionType, state.input, state.context, toolSchemaStr, evalContext, abortController.signal);
-        
-        // Evaluate draft
-        const evalResult = await this.evaluateDraft(actionType, fields, state.input, toolSchemaStr, abortController.signal);
-        if (evalResult.valid) {
-          evaluationPass = true;
-        } else {
-          evalContext += `\nError in previous draft: ${evalResult.feedback}. Please fix this.`;
+        try {
+          fields = await this.generateDraft(actionType, state.input, state.context, toolSchemaStr, evalContext, abortController.signal);
+          
+          // Evaluate draft
+          const evalResult = await this.evaluateDraft(actionType, fields, state.input, toolSchemaStr, abortController.signal);
+          if (evalResult.valid) {
+            evaluationPass = true;
+          } else {
+            evalContext += `\nError in previous draft: ${evalResult.feedback}. Please fix this.`;
+            attempts++;
+          }
+        } catch (error) {
+          if (error instanceof MissingArgumentError) {
+            throw error;
+          }
+          evalContext += `\nError in previous draft generation: ${error instanceof Error ? error.message : String(error)}. Please output ONLY valid JSON.`;
           attempts++;
         }
+      }
+      
+      // If we exhausted attempts and still don't have fields (because of parse errors), use fallback
+      if (Object.keys(fields).length === 0) {
+         fields = this.getFallbackDraftFields(actionType, state.input);
       }
       
       // Check for placeholders in required fields
@@ -896,11 +983,9 @@ export class Orchestrator {
       if (error instanceof MissingArgumentError) {
         throw error;
       }
-      console.warn("[Orchestrator] Draft generation failed, using fallback:", error);
+      console.warn("[Orchestrator] Draft generation failed:", error);
+      throw error;
     }
-
-    // Fallback: return basic fields based on action type
-    return this.getFallbackDraftFields(actionType, userInput);
   }
 
   /**
@@ -1315,7 +1400,7 @@ Rules:
     }
 
     const history = getConversationHistory(state.conversationId, 10);
-    const messages = await this.buildResponseMessages(state, history);
+    let messages = await this.buildResponseMessages(state, history);
 
     let fullResponse = "";
     const abortController = new AbortController();
@@ -1323,29 +1408,43 @@ Rules:
     if (existing) existing.abort();
     this.activeStreams.set(state.conversationId, abortController);
 
-    try {
-      for await (const token of streamChat(messages, undefined, abortController.signal)) {
-        fullResponse += token;
-        this.safeSend(mainWindow, "workflow-stream", token);
-      }
+    let attempt = 0;
+    let success = false;
+    
+    while (!success && attempt < 2) {
+      try {
+        for await (const token of streamChat(messages, undefined, abortController.signal)) {
+          fullResponse += token;
+          this.safeSend(mainWindow, "workflow-stream", token);
+        }
 
-      state.response = fullResponse;
-      
-      if (!state.response.trim()) {
-        console.warn("[Orchestrator] Ollama returned empty response, using fallback");
+        state.response = fullResponse;
+        
+        if (!state.response.trim()) {
+          console.warn("[Orchestrator] Ollama returned empty response, using fallback");
+          state.response = this.generateFallbackResponse(state);
+          this.safeSend(mainWindow, "workflow-stream", state.response);
+        }
+        success = true;
+      } catch (error: any) {
+        if (error.name === 'AbortError' || abortController.signal.aborted) {
+          throw error;
+        }
+        if (error.name === 'ContextWindowOverflowError' && attempt === 0) {
+          console.warn("[Orchestrator] Context window overflow, retrying with aggressive truncation...");
+          attempt++;
+          // Re-build messages with much smaller limits
+          messages = await this.buildResponseMessages(state, history.slice(-2), true);
+          continue;
+        }
+        console.warn("[Orchestrator] Ollama unavailable for response, using fallback:", error);
         state.response = this.generateFallbackResponse(state);
         this.safeSend(mainWindow, "workflow-stream", state.response);
+        success = true;
       }
-    } catch (error: any) {
-      if (error.name === 'AbortError' || abortController.signal.aborted) {
-        throw error;
-      }
-      console.warn("[Orchestrator] Ollama unavailable for response, using fallback");
-      state.response = this.generateFallbackResponse(state);
-      this.safeSend(mainWindow, "workflow-stream", state.response);
-    } finally {
-      this.activeStreams.delete(state.conversationId);
     }
+    
+    this.activeStreams.delete(state.conversationId);
   }
 
   // ── Stream Management ──────────────────────────────────────────────────────
@@ -1533,7 +1632,8 @@ Rules:
 
   private async buildResponseMessages(
     state: WorkflowState,
-    history: Message[]
+    history: Message[],
+    aggressiveTruncation: boolean = false
   ): Promise<Array<{ role: "system" | "user" | "assistant"; content: string }>> {
     const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [];
 
@@ -1552,7 +1652,8 @@ Rules:
             const humanized = humanizeDates(c.result);
             const str = JSON.stringify(humanized);
             const strTokens = str.split(/\s+/);
-            return strTokens.length > 750 ? strTokens.slice(0, 750).join(" ") + "..." : str;
+            const limit = aggressiveTruncation ? 200 : 750;
+            return strTokens.length > limit ? strTokens.slice(0, limit).join(" ") + "..." : str;
           }
           return `Error fetching from ${c.server}: ${c.error}`;
         })
@@ -1585,7 +1686,12 @@ Rules:
       const recentHistory = history.slice(-10);
       for (const msg of recentHistory) {
         if (msg.role === "user" || msg.role === "assistant") {
-          messages.push({ role: msg.role as "user" | "assistant", content: msg.content });
+          // Truncate history messages to prevent context window overflow
+          const charLimit = aggressiveTruncation ? 500 : 2000;
+          const content = msg.content.length > charLimit 
+            ? msg.content.slice(0, charLimit) + "... [truncated]" 
+            : msg.content;
+          messages.push({ role: msg.role as "user" | "assistant", content });
         }
       }
 
@@ -1608,9 +1714,10 @@ Rules:
         const contextStr = toolResults
           .map((c) => {
             if (c.type === "tool_result") {
-              // Humanize ISO dates so LLM outputs natural phrasing
               const humanized = humanizeDates(c.result);
-              return JSON.stringify(humanized, null, 2);
+              const str = JSON.stringify(humanized, null, 2);
+              const strTokens = str.split(/\s+/);
+              return strTokens.length > 750 ? strTokens.slice(0, 750).join(" ") + "..." : str;
             }
             return `Error: ${c.error}`;
           })

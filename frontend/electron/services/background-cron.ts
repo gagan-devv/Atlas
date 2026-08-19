@@ -1,4 +1,6 @@
 import { Notification } from 'electron';
+import { getToken, setToken, listConfigured } from './token-store';
+import { refreshGoogleToken } from './google-oauth';
 import { MCPServerManager } from './mcp-manager';
 
 export class CronEngine {
@@ -52,12 +54,13 @@ export class CronEngine {
         }
         for (const email of newEmails) {
           const subject = email.subject || '';
-          const from = email.from || '';
-          // Identify urgent items based on heuristic
-          if (subject.toLowerCase().includes('urgent') || from.toLowerCase().includes('sarah')) {
+          const urgentKeywords = ['urgent', 'important', 'action required', 'asap'];
+          const isUrgent = urgentKeywords.some((kw) => subject.toLowerCase().includes(kw));
+          if (isUrgent) {
              try {
+               const senderName = (email.from || '').split('<')[0].trim() || 'Unknown Sender';
                new Notification({
-                  title: `Urgent email from ${from.split('<')[0].trim()}`,
+                  title: `Urgent email from ${senderName}`,
                   body: subject
                }).show();
              } catch (e) {
@@ -67,6 +70,21 @@ export class CronEngine {
         }
       }
       
+      // 3. Automated OAuth token rotation
+      const configured = listConfigured();
+      if (configured.includes("google_workspace")) {
+        const creds = getToken("google_workspace") as any;
+        if (creds && creds.refresh_token && creds.client_id && creds.client_secret) {
+          try {
+            const newToken = await refreshGoogleToken(creds.client_id, creds.client_secret, creds.refresh_token);
+            setToken("google_workspace", { ...creds, access_token: newToken });
+            console.log("[CronEngine] Automated OAuth token rotation successful for google_workspace");
+          } catch (e) {
+            console.error("[CronEngine] Automated OAuth token rotation failed:", e);
+          }
+        }
+      }
+
       // 2. Check Calendar for upcoming events in the next hour
       const timeMin = new Date().toISOString();
       const timeMax = new Date(Date.now() + 60 * 60 * 1000).toISOString(); 

@@ -2,6 +2,8 @@
 
 import { useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import { useWindowVirtualizer } from "@tanstack/react-virtual";
+import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { RefreshCw, CheckSquare } from "lucide-react";
 import { BriefingCard } from "@/components/composite/BriefingCard";
@@ -247,8 +249,7 @@ export default function BriefingPage() {
             {visibleItems.length === 0 ? (
               <EmptyBriefing key="empty" />
             ) : (
-              <motion.div
-                className="flex flex-col gap-4"
+              <motion.div key="briefing-list" className="flex flex-col gap-4"
                 role="feed"
                 aria-label="Today's briefing items"
                 aria-live="polite"
