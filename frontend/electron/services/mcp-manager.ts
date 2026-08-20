@@ -414,7 +414,7 @@ export class MCPServerManager {
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(id);
         reject(new Error(`MCP request timeout for ${name}/${method}`));
-      }, 60000);
+      }, 30000);
 
       this.pendingRequests.set(id, { serverName: name, resolve, reject, timeout });
       

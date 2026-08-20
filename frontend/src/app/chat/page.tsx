@@ -1059,7 +1059,6 @@ function ChatPageInner() {
       let unsubTool: (() => void) | null = null;
       let unsubApproval: (() => void) | null = null;
       let unsubDraft: (() => void) | null = null;
-      let executionTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
       const cleanupAll = () => {
         unsubStream?.();
@@ -1067,11 +1066,11 @@ function ChatPageInner() {
         unsubTool?.();
         unsubApproval?.();
         unsubDraft?.();
-        if (executionTimeoutId) clearTimeout(executionTimeoutId);
         unsubscribersRef.current = [];
       };
 
-      unsubStream = window.atlasElectron!.onWorkflowStream((token: string) => {
+      unsubStream = window.atlasElectron!.onWorkflowStream((payload: any) => {
+        const token = typeof payload === 'string' ? payload : (payload.content || '');
         if (!mountedRef.current) return;
         setMessages((prev) =>
           prev.map((m) =>
@@ -1242,7 +1241,7 @@ function ChatPageInner() {
 
         await window.atlasElectron!.executeWorkflow(finalPrompt);
         // Set a timeout — if workflow-complete doesn't fire within 5 minutes, recover
-        executionTimeoutId = setTimeout(() => {
+        setTimeout(() => {
           if (!mountedRef.current) return;
           setStatus((currentStatus) => {
             if (currentStatus !== "idle") {
@@ -1404,7 +1403,7 @@ function ChatPageInner() {
 
     // Signal the main process (best-effort acknowledgement)
     if (hasElectronIPC()) {
-      window.atlasElectron!.abortWorkflow().catch(console.error);
+      window.atlasElectron!.abortWorkflow({ conversationId: conversationIdRef.current || '' }).catch(console.error);
     }
 
     // Stop streaming — mark all messages as not streaming
