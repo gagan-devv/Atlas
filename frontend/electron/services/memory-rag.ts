@@ -159,8 +159,8 @@ ${documents.map((d, i) => `[${i}] ${d}`).join('\n')}
 Output ONLY a JSON array of numbers corresponding to the scores, e.g. [8, 2, 5]. Nothing else.`;
   
   try {
-    // Adding 30s timeout to prevent hanging if model fails
-    const response = await chat([{ role: 'user', content: prompt }], undefined, 30000);
+    // Adding 120s timeout to prevent hanging if model fails
+    const response = await chat([{ role: 'user', content: prompt }], undefined, 120000);
     const match = response.match(/\[[\s\S]*\]/);
     if (!match) throw new Error("No JSON array found in response");
     
@@ -205,7 +205,7 @@ export async function searchContext(query: string, topK: number = 3): Promise<st
 }
 
 function cosineSimilarity(vecA: number[], vecB: number[]): number {
-  if (vecA.length !== vecB.length) return 0; // dimension mismatch guard
+  if (!vecA || !vecB || vecA.length !== vecB.length || vecA.length === 0) return 0;
   let dotProduct = 0;
   let normA = 0;
   let normB = 0;
@@ -217,5 +217,8 @@ function cosineSimilarity(vecA: number[], vecB: number[]): number {
   }
   
   if (normA === 0 || normB === 0) return 0;
-  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+  const denominator = Math.sqrt(normA) * Math.sqrt(normB);
+  if (denominator === 0 || isNaN(denominator)) return 0;
+  const sim = dotProduct / denominator;
+  return isNaN(sim) ? 0 : sim;
 }
