@@ -40,6 +40,7 @@ module.exports = {
       { target: "deb", arch: ["x64"] },
       { target: "tar.gz", arch: ["x64"] },
     ],
+    maintainer: "AnshX01 <anshwww@gmail.com>",
     icon: "public/icon.png",
     category: "Office",
     artifactName: "${productName}-${version}-linux-${arch}.${ext}",

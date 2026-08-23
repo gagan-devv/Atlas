@@ -4,7 +4,10 @@
   "version": "0.1.0-beta",
   "private": true,
   "repository": "https://github.com/AnshX01/Atlas",
-  "author": "AnshX01",
+  "author": {
+    "name": "AnshX01",
+    "email": "anshwww@gmail.com"
+  },
   "description": "Atlas",
   "main": "dist-electron/main.js",
   "scripts": {
