@@ -19,3 +19,29 @@ Atlas is a personal assistant running entirely on your local machine using Ollam
 2. Open the **Settings** menu.
 3. You will see colored icons for integrations like **Gmail**, **Notion**, and **GitHub**. Click them to authenticate.
 
+---
+
+## 🐳 Running Atlas with Docker Compose
+
+You can spin up the complete Atlas application stack (Frontend, Backend, PostgreSQL, Redis, Qdrant, Neo4j, and Ollama) using Docker Compose:
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/gagan-devv/Atlas.git
+cd Atlas
+
+# 2. Copy the sample environment file
+cp .env.example .env
+
+# 3. Start all services in detached mode
+docker compose up -d --build
+```
+
+### Accessing Services
+- **Next.js Web Frontend**: [http://localhost:3000](http://localhost:3000)
+- **FastAPI Backend API**: [http://localhost:8000/docs](http://localhost:8000/docs)
+- **Neo4j Browser**: [http://localhost:7474](http://localhost:7474) (Auth: `neo4j` / `password`)
+- **Qdrant Vector DB**: [http://localhost:6333](http://localhost:6333)
+- **Ollama AI Engine**: [http://localhost:11434](http://localhost:11434)
+
+

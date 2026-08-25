@@ -3,10 +3,10 @@
   "productName": "Atlas",
   "version": "0.1.0-beta",
   "private": true,
-  "repository": "https://github.com/AnshX01/Atlas",
+  "repository": "https://github.com/gagan-devv/Atlas",
   "author": {
-    "name": "AnshX01",
-    "email": "anshwww@gmail.com"
+    "name": "Gagan Ahlawat",
+    "email": "gagan.devvv@gmail.com"
   },
   "description": "Atlas",
   "main": "dist-electron/main.js",
